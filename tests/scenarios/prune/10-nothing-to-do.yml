@@ -1,0 +1,17 @@
+description: A cluster matching the inventory produces no action and no warning
+input:
+  groups: {k0s_controllers: [cp1], k0s_workers: [w1, w2]}
+  nodes: [{name: w1, ready: true}, {name: w2, ready: true}]
+  etcd_members: {cp1: "https://10.21.0.1:2380"}
+  controlnodes: [cp1]
+  etcd_health: {cp1: true}
+  prune: true
+  prune_max: 1
+expect:
+  workers: []
+  controllers: []
+  controlnodes: []
+  waiting: []
+  warnings: []
+  members: [cp1, w1, w2]
+  no_errors: true

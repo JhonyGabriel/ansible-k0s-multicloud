@@ -1,0 +1,26 @@
+---
+# site.yml step 4: creates the cluster on the leader (ADR-011). Runs only when
+# the preflight chose to bootstrap. It does not wait for Cilium: without
+# workers there is nowhere for it to run.
+
+- name: Skip when the cluster already exists
+  ansible.builtin.meta: end_host
+  when: not (hostvars['localhost'].k0s_bootstrap_mode | bool)
+
+- name: Render the configuration
+  ansible.builtin.include_tasks: config.yml
+
+- name: Install the controller service
+  ansible.builtin.command: "{{ k0s_bin }} install controller --config {{ k0s_config_file }}"
+  args:
+    creates: /etc/systemd/system/k0scontroller.service
+
+- name: Start the controller
+  ansible.builtin.systemd_service:
+    name: k0scontroller
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Wait for the API
+  ansible.builtin.include_tasks: wait_api.yml

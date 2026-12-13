@@ -1,0 +1,18 @@
+# WireGuard mesh state (ADR-003). Maintained by Ansible: do not edit by hand.
+#
+# A peer is added when its host appears in the inventory and is removed only
+# after it has left the cluster. It holds public data only. Entry format:
+#
+#   cp1:
+#     role: controller          # controller | worker
+#     mesh_ip: 10.21.0.1
+#     endpoint: 198.51.100.10:51820
+#     listen_port: 51820
+#     mesh_site: ""             # optional
+#     lan_ip: ""                # optional
+#     zone: ""                  # "" | onprem
+#     public_key: <WireGuard public key>
+#
+# This file sits next to the example inventory. Keep the state of a real
+# environment next to its own (private) inventory.
+mesh_peers: {}

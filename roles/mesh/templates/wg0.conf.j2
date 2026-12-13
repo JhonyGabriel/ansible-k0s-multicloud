@@ -1,0 +1,21 @@
+# {{ ansible_managed }}
+# Generated from {{ mesh_state_file | basename }}. Peers: {{ mesh_wg_peers | length }}.
+[Interface]
+Address = {{ mesh_me.mesh_ip }}/{{ mesh_cidr | split('/') | last }}
+ListenPort = {{ mesh_me.listen_port }}
+MTU = {{ mesh_mtu }}
+# Routes: the connected /{{ mesh_cidr | split('/') | last }} route covers the whole mesh (ADR-004).
+Table = off
+# The private key never leaves the host and never goes through Ansible.
+PostUp = wg set %i private-key /etc/wireguard/private.key
+{% for peer in mesh_wg_peers %}
+
+[Peer]
+# {{ peer.name }}
+PublicKey = {{ peer.public_key }}
+AllowedIPs = {{ peer.allowed_ip }}
+Endpoint = {{ peer.endpoint }}
+{% if peer.keepalive %}
+PersistentKeepalive = {{ peer.keepalive }}
+{% endif %}
+{% endfor %}

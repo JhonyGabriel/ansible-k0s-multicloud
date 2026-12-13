@@ -1,0 +1,106 @@
+---
+# site.yml step 6: joins new workers and keeps the service up on existing ones.
+
+- name: Classify the worker
+  ansible.builtin.set_fact:
+    k0s_is_new_worker: "{{ not (k0s_has_data | bool) }}"
+    k0s_worker_args: >-
+      --kubelet-extra-args=--node-ip={{ mesh_ip }}
+      {% if (k0s_zone | default('')) == 'onprem' %}
+      --labels={{ k0s_onprem_label }} --taints={{ k0s_onprem_taint }}
+      {% endif %}
+
+- name: Ensure the existing worker service is enabled and running
+  ansible.builtin.systemd_service:
+    name: k0sworker
+    enabled: true
+    state: started
+  when: not k0s_is_new_worker
+
+- name: Join the new worker
+  when: k0s_is_new_worker
+  block:
+    - name: Create /etc/k0s
+      ansible.builtin.file:
+        path: /etc/k0s
+        state: directory
+        owner: root
+        group: root
+        mode: "0750"
+
+    - name: Create a worker join token (1 hour)
+      ansible.builtin.command: "{{ k0s_bin }} token create --role=worker --expiry=1h"
+      delegate_to: "{{ hostvars['localhost'].k0s_leader }}"
+      register: k0s_join_token
+      changed_when: false
+      no_log: true
+
+    - name: Write the token on the host
+      ansible.builtin.copy:
+        content: "{{ k0s_join_token.stdout | trim }}\n"
+        dest: "{{ k0s_token_file }}"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+
+    - name: Install the worker service
+      ansible.builtin.command: >-
+        {{ k0s_bin }} install worker --token-file {{ k0s_token_file }}
+        {{ k0s_worker_args | trim }}
+      args:
+        creates: /etc/systemd/system/k0sworker.service
+
+    - name: Start the worker
+      ansible.builtin.systemd_service:
+        name: k0sworker
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: Wait for the node to appear in the cluster
+      ansible.builtin.command: "{{ k0s_bin }} kubectl get node {{ inventory_hostname }}"
+      delegate_to: "{{ hostvars['localhost'].k0s_leader }}"
+      register: k0s_node_seen
+      changed_when: false
+      failed_when: false
+      retries: 60
+      delay: 5
+      until: k0s_node_seen.rc == 0
+
+    - name: Wait for the node to be Ready
+      ansible.builtin.command: >-
+        {{ k0s_bin }} kubectl wait node/{{ inventory_hostname }}
+        --for=condition=Ready --timeout={{ k0s_node_ready_timeout }}
+      delegate_to: "{{ hostvars['localhost'].k0s_leader }}"
+      changed_when: false
+
+  always:
+    - name: Delete the token
+      ansible.builtin.file:
+        path: "{{ k0s_token_file }}"
+        state: absent
+
+- name: Wait for Cilium on the new node
+  ansible.builtin.command: >-
+    {{ k0s_bin }} kubectl -n kube-system wait pod -l k8s-app=cilium
+    --field-selector spec.nodeName={{ inventory_hostname }}
+    --for=condition=Ready --timeout={{ k0s_system_ready_timeout }}
+  delegate_to: "{{ hostvars['localhost'].k0s_leader }}"
+  when: k0s_is_new_worker
+  changed_when: false
+
+# Only when a worker joined in this run. The Available condition tolerates
+# missing replicas (a powered-off node), unlike "rollout status": a worker that
+# is down must not block every run.
+- name: Wait for cilium-operator and CoreDNS to be available
+  ansible.builtin.command: >-
+    {{ k0s_bin }} kubectl -n kube-system wait {{ item }}
+    --for=condition=Available --timeout={{ k0s_system_ready_timeout }}
+  loop: [deployment/cilium-operator, deployment/coredns]
+  delegate_to: "{{ hostvars['localhost'].k0s_leader }}"
+  run_once: true
+  when: >-
+    ansible_play_hosts | map('extract', hostvars, 'k0s_is_new_worker')
+    | map('bool') | select | list | length > 0
+  changed_when: false

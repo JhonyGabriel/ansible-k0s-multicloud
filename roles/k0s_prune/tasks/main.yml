@@ -1,0 +1,102 @@
+---
+# site.yml step 8 (on the leader). It always lists who is in the cluster and
+# publishes it in hostvars['localhost'].k0s_cluster_members (used by the mesh
+# exit). It removes anything only with k0s_prune=true, and only if the whole
+# plan passes the safety checks (ADRs 010 and 011): an error in the plan aborts
+# before any action.
+
+- name: List the nodes
+  ansible.builtin.command: "{{ k0s_kubectl }} get nodes -o json"
+  register: prune_nodes_raw
+  changed_when: false
+
+- name: List the etcd members
+  ansible.builtin.command: "{{ k0s_bin }} etcd member-list"
+  register: prune_etcd_raw
+  changed_when: false
+
+- name: List the ControlNodes
+  ansible.builtin.command: "{{ k0s_kubectl }} get controlnodes -o json"
+  register: prune_controlnodes_raw
+  changed_when: false
+  failed_when: false
+
+- name: Collect the cluster state
+  ansible.builtin.set_fact:
+    prune_nodes: >-
+      {% set out = [] %}{% for n in (prune_nodes_raw.stdout | from_json)['items'] %}{% set _ = out.append({
+        'name': n.metadata.name,
+        'ready': (n.status.conditions | default([]) | selectattr('type', 'equalto', 'Ready')
+                  | selectattr('status', 'equalto', 'True') | list | length) > 0}) %}{% endfor %}{{ out }}
+    prune_etcd_members: "{{ (prune_etcd_raw.stdout | from_json).members | default({}) }}"
+    prune_controlnodes: >-
+      {{ ((prune_controlnodes_raw.stdout | from_json)['items'] | map(attribute='metadata.name') | list)
+         if prune_controlnodes_raw.rc == 0 else [] }}
+
+# HTTP/1.1: with more than one member, the peer port rejects curl's HTTP/2
+# negotiation (error 56) and every member would look unhealthy.
+- name: Check the health of each etcd member on the peer port
+  ansible.builtin.command: >-
+    curl -sS --http1.1 --max-time 5 --cacert {{ k0s_etcd_pki }}/ca.crt
+    --cert {{ k0s_etcd_pki }}/peer.crt --key {{ k0s_etcd_pki }}/peer.key
+    {{ item.value | regex_replace('/$', '') }}/version
+  loop: "{{ prune_etcd_members | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  register: prune_etcd_probe
+  changed_when: false
+  failed_when: false
+
+- name: Record the members' health
+  ansible.builtin.set_fact:
+    prune_etcd_health: >-
+      {% set h = {} %}{% for r in prune_etcd_probe.results %}{% set _ = h.update({r.item.key: r.rc == 0 and 'etcdserver' in r.stdout}) %}{% endfor %}{{ h }}
+
+- name: Compute the removal plan
+  ansible.builtin.set_fact:
+    prune_plan: >-
+      {{ groups | k0s_prune_plan(prune_nodes, prune_etcd_members, prune_controlnodes,
+                                 prune_etcd_health, k0s_prune | bool, k0s_prune_max | int,
+                                 groups['all'] | difference(groups['k0s_reachable'] | default([]))) }}
+
+- name: Prune warnings
+  ansible.builtin.debug:
+    msg: "{{ prune_plan.warnings }}"
+  when: prune_plan.warnings | length > 0
+
+- name: Refuse the prune
+  ansible.builtin.fail:
+    msg: "{{ prune_plan.errors | join(' ') }}"
+  when: prune_plan.errors | length > 0
+
+- name: Prune summary
+  ansible.builtin.debug:
+    msg:
+      workers: "{{ prune_plan.workers | map(attribute='name') | list }}"
+      controllers: "{{ prune_plan.controllers | map(attribute='name') | list }}"
+  when: prune_plan.workers | length > 0 or prune_plan.controllers | length > 0
+
+- name: Remove workers
+  ansible.builtin.include_tasks: remove_worker.yml
+  loop: "{{ prune_plan.workers }}"
+  loop_control:
+    loop_var: prune_worker
+    label: "{{ prune_worker.name }}"
+
+- name: Remove the controller from etcd
+  ansible.builtin.command: "{{ k0s_bin }} etcd leave --peer-address {{ item.peer_address }}"
+  loop: "{{ prune_plan.controllers }}"
+  loop_control:
+    label: "{{ item.name }}"
+  changed_when: true
+
+- name: Delete the ControlNodes of removed controllers
+  ansible.builtin.command: "{{ k0s_kubectl }} delete controlnode {{ item }} --ignore-not-found"
+  loop: "{{ prune_plan.controlnodes }}"
+  changed_when: true
+
+- name: Publish who stays in the cluster
+  ansible.builtin.set_fact:
+    k0s_cluster_members: "{{ prune_plan.members }}"
+  delegate_to: localhost
+  delegate_facts: true

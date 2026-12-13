@@ -1,0 +1,13 @@
+description: With k0s_prune, the worker outside the inventory leaves the cluster
+input:
+  groups: {k0s_controllers: [cp1], k0s_workers: [w1]}
+  nodes: [{name: w1, ready: true}, {name: w2, ready: true}]
+  etcd_members: {cp1: "https://10.21.0.1:2380"}
+  etcd_health: {cp1: true}
+  prune: true
+  prune_max: 1
+expect:
+  workers: [{name: w2, ready: true, drain: true}]
+  controllers: []
+  members: [cp1, w1]
+  no_errors: true

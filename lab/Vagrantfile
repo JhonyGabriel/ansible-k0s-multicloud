@@ -1,0 +1,73 @@
+# Local lab for the multi-provider k0s cluster: VirtualBox VMs simulating hosts
+# on different providers. Prerequisites and usage: lab/README.md.
+#
+# The host-only network 198.51.100.0/24 (TEST-NET-2) plays the internet. It uses
+# a documentation range because the preflight refuses WireGuard endpoints on
+# private IPs (ADR-012). The 10.21.0.0/24 mesh runs on top, as in production.
+#
+# VMs with autostart: false start only when named: vagrant up w3
+
+LAB_NET = "198.51.100"
+BOX = ENV.fetch("LAB_BOX", "bento/ubuntu-24.04")
+PUBKEY_FILE = File.expand_path(ENV.fetch("LAB_SSH_PUBKEY", "~/.ssh/id_rsa.pub"))
+
+# mtu: MTU of the "public" NIC. Different values simulate different providers
+# and exercise the fixed 1380 MTU on wg0 (ADR-006).
+MACHINES = {
+  "cp1" => { ip: 10, mem: 2048, cpus: 2, mtu: 1500, autostart: true  },
+  "w1"  => { ip: 20, mem: 1536, cpus: 2, mtu: 1500, autostart: true  },
+  "w2"  => { ip: 30, mem: 1536, cpus: 2, mtu: 1450, autostart: true  }, # "provider B"
+  "w3"  => { ip: 40, mem: 1536, cpus: 2, mtu: 1460, autostart: false }, # add-a-worker test
+  "cp2" => { ip: 11, mem: 1536, cpus: 2, mtu: 1500, autostart: false }, # phase 2
+  "cp3" => { ip: 12, mem: 1536, cpus: 2, mtu: 1500, autostart: false }, # phase 2
+}
+
+unless File.exist?(PUBKEY_FILE)
+  abort "Public key #{PUBKEY_FILE} not found. Set LAB_SSH_PUBKEY."
+end
+PUBKEY = File.read(PUBKEY_FILE).strip
+
+Vagrant.configure("2") do |config|
+  config.vm.box = BOX
+  config.vm.synced_folder ".", "/vagrant", disabled: true
+  config.vm.box_check_update = false
+
+  MACHINES.each do |name, m|
+    config.vm.define name, autostart: m[:autostart] do |node|
+      ip = "#{LAB_NET}.#{m[:ip]}"
+      node.vm.hostname = name
+      node.vm.network "private_network", ip: ip, netmask: "255.255.255.0"
+
+      node.vm.provider "virtualbox" do |vb|
+        vb.name = "k0s-lab-#{name}"
+        vb.memory = m[:mem]
+        vb.cpus = m[:cpus]
+        vb.linked_clone = true
+        vb.customize ["modifyvm", :id, "--audio-driver", "none"]
+      end
+
+      # The host's SSH key so Ansible logs in as vagrant, and the public NIC
+      # MTU persisted through netplan (applied right away with ip link).
+      node.vm.provision "shell", name: "lab-base", inline: <<~SHELL
+        set -eu
+        install -d -m 700 -o vagrant -g vagrant /home/vagrant/.ssh
+        grep -qxF '#{PUBKEY}' /home/vagrant/.ssh/authorized_keys 2>/dev/null \
+          || echo '#{PUBKEY}' >> /home/vagrant/.ssh/authorized_keys
+        chown vagrant:vagrant /home/vagrant/.ssh/authorized_keys
+        chmod 600 /home/vagrant/.ssh/authorized_keys
+
+        iface="$(ip -o -4 addr show | awk '$4 == "#{ip}/24" {print $2}')"
+        [ -n "$iface" ] || { echo "interface with #{ip} not found" >&2; exit 1; }
+        ip link set dev "$iface" mtu #{m[:mtu]}
+        cat > /etc/netplan/60-lab-mtu.yaml <<EOF
+        network:
+          version: 2
+          ethernets:
+            $iface:
+              mtu: #{m[:mtu]}
+        EOF
+        chmod 600 /etc/netplan/60-lab-mtu.yaml
+      SHELL
+    end
+  end
+end

@@ -1,0 +1,16 @@
+description: A powered-off active host stays in the state with its known key
+input:
+  current:
+    w2: {role: worker, mesh_ip: 10.21.0.12, public_key: KW2, endpoint: "198.51.100.30:51820"}
+  groups: {k0s_controllers: [cp1], k0s_workers: [w2]}
+  hostvars:
+    cp1: {ansible_host: 198.51.100.10, mesh_ip: 10.21.0.1, mesh_public_key: KCP1}
+    w2: {ansible_host: 198.51.100.30, mesh_ip: 10.21.0.12}
+  reachable: [cp1]
+expect:
+  warnings: []
+  peers:
+    cp1: {role: controller, mesh_ip: 10.21.0.1, endpoint: "198.51.100.10:51820", listen_port: 51820,
+          mesh_site: "", lan_ip: "", zone: "", public_key: KCP1}
+    w2: {role: worker, mesh_ip: 10.21.0.12, endpoint: "198.51.100.30:51820", listen_port: 51820,
+         mesh_site: "", lan_ip: "", zone: "", public_key: KW2}

@@ -1,0 +1,4 @@
+# WireGuard mesh state (ADR-003). Maintained by Ansible: do not edit by hand.
+# A peer is added when its host appears in the inventory and is removed only
+# after it has left the cluster. It holds public data only.
+{{ {'mesh_peers': mesh_state_new} | to_nice_yaml(indent=2, sort_keys=true) }}

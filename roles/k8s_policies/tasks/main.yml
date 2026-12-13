@@ -1,0 +1,149 @@
+---
+# site.yml step 7 (on the leader): on-prem isolation (ADR-013), gVisor
+# RuntimeClass and admission policies (ADR-016).
+
+- name: List the nodes
+  ansible.builtin.command: "{{ k0s_kubectl }} get nodes -o json"
+  register: pol_nodes_raw
+  changed_when: false
+
+- name: Compute the label and taint of each inventory worker
+  ansible.builtin.set_fact:
+    pol_nodes: >-
+      {% set out = [] %}{% for n in (pol_nodes_raw.stdout | from_json)['items'] if n.metadata.name in (groups['k0s_workers'] | default([])) %}{% set _ = out.append({
+        'name': n.metadata.name,
+        'want_onprem': (hostvars[n.metadata.name].k0s_zone | default('')) == 'onprem',
+        'has_label': (n.metadata.labels | default({})).get(k8s_onprem_label_key) == k8s_onprem_label_value,
+        'has_taint': (n.spec.taints | default([]) | selectattr('key', 'equalto', 'zone')
+                      | selectattr('value', 'equalto', 'onprem')
+                      | selectattr('effect', 'equalto', 'NoSchedule') | list | length) > 0}) %}{% endfor %}{{ out }}
+
+- name: Add the on-prem label
+  ansible.builtin.command: >-
+    {{ k0s_kubectl }} label node {{ item.name }}
+    {{ k8s_onprem_label_key }}={{ k8s_onprem_label_value }} --overwrite
+  loop: "{{ pol_nodes | selectattr('want_onprem') | rejectattr('has_label') | list }}"
+  loop_control:
+    label: "{{ item.name }}"
+  changed_when: true
+
+- name: Add the on-prem taint
+  ansible.builtin.command: "{{ k0s_kubectl }} taint node {{ item.name }} {{ k8s_onprem_taint }} --overwrite"
+  loop: "{{ pol_nodes | selectattr('want_onprem') | rejectattr('has_taint') | list }}"
+  loop_control:
+    label: "{{ item.name }}"
+  changed_when: true
+
+- name: Remove the on-prem label from nodes that are no longer on-prem
+  ansible.builtin.command: "{{ k0s_kubectl }} label node {{ item.name }} {{ k8s_onprem_label_key }}-"
+  loop: "{{ pol_nodes | rejectattr('want_onprem') | selectattr('has_label') | list }}"
+  loop_control:
+    label: "{{ item.name }}"
+  changed_when: true
+
+- name: Remove the on-prem taint from nodes that are no longer on-prem
+  ansible.builtin.command: "{{ k0s_kubectl }} taint node {{ item.name }} {{ k8s_onprem_taint }}-"
+  loop: "{{ pol_nodes | rejectattr('want_onprem') | selectattr('has_taint') | list }}"
+  loop_control:
+    label: "{{ item.name }}"
+  changed_when: true
+
+- name: Create the manifest directory
+  ansible.builtin.file:
+    path: "{{ k8s_policies_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Render the gVisor and admission policy manifest
+  ansible.builtin.template:
+    src: admission.yaml.j2
+    dest: "{{ k8s_policies_dir }}/admission.yaml"
+    owner: root
+    group: root
+    mode: "0640"
+
+- name: Render the on-prem namespace manifests
+  ansible.builtin.template:
+    src: onprem-namespace.yaml.j2
+    dest: "{{ k8s_policies_dir }}/onprem-{{ ns }}.yaml"
+    owner: root
+    group: root
+    mode: "0640"
+  loop: "{{ onprem_namespaces }}"
+  loop_control:
+    loop_var: ns
+
+# kubectl diff: rc 0 no difference, 1 difference, >1 error (including a
+# namespace that does not exist yet). Anything but 0 goes to apply, which
+# reports the real error if there is one.
+- name: Compare the manifests with the cluster
+  ansible.builtin.command: "{{ k0s_kubectl }} diff -f {{ k8s_policies_dir }}/{{ item }}.yaml"
+  loop: "{{ ['admission'] + (onprem_namespaces | map('regex_replace', '^', 'onprem-') | list) }}"
+  register: pol_diff
+  changed_when: false
+  failed_when: false
+
+- name: Apply the manifests that changed
+  ansible.builtin.command: "{{ k0s_kubectl }} apply -f {{ k8s_policies_dir }}/{{ item.item }}.yaml"
+  loop: "{{ pol_diff.results | rejectattr('rc', 'equalto', 0) | list }}"
+  loop_control:
+    label: "{{ item.item }}"
+  changed_when: true
+
+- name: Check NodeRestriction on the API server
+  ansible.builtin.shell: set -o pipefail; pgrep -a kube-apiserver | grep -o 'enable-admission-plugins=[^ ]*'
+  args:
+    executable: /bin/bash
+  register: pol_admission
+  changed_when: false
+  failed_when: "'NodeRestriction' not in pol_admission.stdout"
+
+- name: Checks on the on-prem nodes
+  when: pol_nodes | selectattr('want_onprem') | list | length > 0
+  block:
+    - name: Read the system DaemonSets and pods
+      ansible.builtin.command: "{{ k0s_kubectl }} -n kube-system get daemonsets,pods -o json"
+      register: pol_system_raw
+      changed_when: false
+
+    - name: Find DaemonSets without the toleration and misplaced pods
+      ansible.builtin.set_fact:
+        pol_onprem_nodes: "{{ pol_nodes | selectattr('want_onprem') | map(attribute='name') | list }}"
+        pol_items: "{{ (pol_system_raw.stdout | from_json)['items'] }}"
+
+    - name: Refuse an essential DaemonSet that does not tolerate the on-prem taint
+      ansible.builtin.assert:
+        that: >-
+          (item.spec.template.spec.tolerations | default([])
+           | selectattr('operator', 'defined') | selectattr('operator', 'equalto', 'Exists')
+           | rejectattr('key', 'defined') | list | length > 0)
+          or
+          (item.spec.template.spec.tolerations | default([])
+           | selectattr('key', 'defined') | selectattr('key', 'equalto', 'zone') | list | length > 0)
+        fail_msg: "DaemonSet {{ item.metadata.name }} does not tolerate the {{ k8s_onprem_taint }} taint."
+        quiet: true
+      loop: >-
+        {{ pol_items | selectattr('kind', 'equalto', 'DaemonSet')
+           | selectattr('metadata.name', 'in', k8s_onprem_required_daemonsets) | list }}
+      loop_control:
+        label: "{{ item.metadata.name }}"
+
+    # Allowed: DaemonSet pods and the node's own static pods (owner Node, such
+    # as the NLLB Envoy).
+    - name: Refuse a non-DaemonSet system pod on an on-prem node
+      ansible.builtin.assert:
+        that: >-
+          item.metadata.ownerReferences | default([])
+          | selectattr('kind', 'in', ['DaemonSet', 'Node']) | list | length > 0
+        fail_msg: >-
+          Pod {{ item.metadata.name }} (kube-system) runs on the on-prem node {{ item.spec.nodeName }}.
+          Only system DaemonSets and the node's static pods may run there (ADR-013).
+        quiet: true
+      loop: >-
+        {{ pol_items | selectattr('kind', 'equalto', 'Pod')
+           | selectattr('spec.nodeName', 'defined')
+           | selectattr('spec.nodeName', 'in', pol_onprem_nodes) | list }}
+      loop_control:
+        label: "{{ item.metadata.name }}"

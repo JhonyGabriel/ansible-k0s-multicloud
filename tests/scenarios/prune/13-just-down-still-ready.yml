@@ -1,0 +1,12 @@
+description: A host that just went down still shows Ready but did not answer over SSH, so it is not drained
+input:
+  groups: {k0s_controllers: [cp1], k0s_workers: [w1], k0s_decommission: [w2]}
+  nodes: [{name: w1, ready: true}, {name: w2, ready: true}]
+  etcd_members: {cp1: "https://10.21.0.1:2380"}
+  etcd_health: {cp1: true}
+  prune: true
+  unreachable: [w2]
+expect:
+  workers: [{name: w2, ready: true, drain: false}]
+  members: [cp1, w1]
+  no_errors: true

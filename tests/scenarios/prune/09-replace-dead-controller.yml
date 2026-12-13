@@ -1,0 +1,14 @@
+description: Replacement (cp2 dead, cp4 new in the inventory) removes cp2 with cp1 and cp3 healthy
+input:
+  groups: {k0s_controllers: [cp1, cp3, cp4], k0s_workers: [w1]}
+  nodes: [{name: w1, ready: true}]
+  etcd_members: {cp1: "https://10.21.0.1:2380", cp2: "https://10.21.0.2:2380", cp3: "https://10.21.0.3:2380"}
+  controlnodes: [cp1, cp2, cp3]
+  etcd_health: {cp1: true, cp3: true}
+  prune: true
+  prune_max: 1
+expect:
+  controllers: [{name: cp2, peer_address: 10.21.0.2}]
+  controlnodes: [cp2]
+  members: [cp1, cp3, w1]
+  no_errors: true

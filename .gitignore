@@ -1,0 +1,21 @@
+# Admin credentials written by the kubeconfig role, next to each inventory
+# (anchored, so roles/kubeconfig/ is not ignored).
+/kubeconfig/
+/lab/kubeconfig/
+
+# Real environments: keep your inventory and mesh state in a private repository
+# (see README, "Using a private inventory"). Only the examples are tracked here.
+/inventory/hosts.local.yml
+*.local.yml
+
+# Ansible and Python leftovers.
+*.retry
+__pycache__/
+*.pyc
+.ansible/
+
+# Editors and local tooling.
+.vscode/
+.idea/
+.env
+*.bak

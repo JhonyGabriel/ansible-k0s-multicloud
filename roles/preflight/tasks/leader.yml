@@ -1,0 +1,119 @@
+---
+# Picks the leader and decides whether this run bootstraps (ADR-011) and
+# whether the join of new controllers is deferred (ADR-007). Runs on the
+# Ansible machine.
+
+- name: Compute the state of the hosts
+  ansible.builtin.set_fact:
+    k0s_reachable_hosts: "{{ groups['k0s_reachable'] | default([]) }}"
+    k0s_unreachable_active: >-
+      {{ ((groups['k0s_controllers'] | default([])) + (groups['k0s_workers'] | default([])))
+         | difference(groups['k0s_reachable'] | default([])) }}
+    k0s_preflight_failed: >-
+      {{ (groups['k0s_reachable'] | default([])) | difference(groups['k0s_preflight_ok'] | default([])) }}
+    # Inventory order: the leader is the first controller running k0s.
+    # select('in') rather than intersect, which goes through a set and loses the order.
+    k0s_running_controllers: >-
+      {{ (groups['k0s_controllers'] | default([])) | select('in', groups['k0s_running_controllers'] | default([])) | list }}
+    k0s_hosts_with_data: "{{ groups['k0s_with_data'] | default([]) }}"
+
+- name: Refuse to continue after a host preflight failure
+  ansible.builtin.fail:
+    msg: >-
+      The preflight failed on {{ k0s_preflight_failed | join(', ') }} (error above).
+      Nothing was changed.
+  when: k0s_preflight_failed | length > 0
+
+- name: Use the existing cluster
+  ansible.builtin.set_fact:
+    k0s_leader: "{{ k0s_running_controllers | first }}"
+    k0s_cluster_exists: true
+    k0s_bootstrap_mode: false
+  when: k0s_running_controllers | length > 0
+
+- name: Warn that k0s_bootstrap was ignored
+  ansible.builtin.debug:
+    msg: "A cluster already exists (leader {{ k0s_leader }}): k0s_bootstrap=true was ignored."
+  when:
+    - k0s_cluster_exists | default(false)
+    - k0s_bootstrap | bool
+
+- name: Refuse a run without a cluster and without k0s_bootstrap
+  ansible.builtin.fail:
+    msg: >-
+      No controller in the inventory is running k0s. If the cluster does not exist yet,
+      run with -e k0s_bootstrap=true. If it exists, recover a controller before continuing.
+  when:
+    - not (k0s_cluster_exists | default(false))
+    - not (k0s_bootstrap | bool)
+
+- name: Refuse a bootstrap with an unreachable host
+  ansible.builtin.fail:
+    msg: >-
+      The bootstrap needs every host reachable, to confirm that none has k0s data.
+      Unreachable: {{ k0s_unreachable_active | join(', ') }}.
+  when:
+    - not (k0s_cluster_exists | default(false))
+    - k0s_unreachable_active | length > 0
+
+- name: Refuse a bootstrap when a host has k0s data
+  ansible.builtin.fail:
+    msg: >-
+      No controller is running, but these hosts already have k0s data:
+      {{ k0s_hosts_with_data | join(', ') }}. A bootstrap would create a second cluster.
+      Recover the controller or clean the hosts with k0s reset first.
+  when:
+    - not (k0s_cluster_exists | default(false))
+    - k0s_hosts_with_data | length > 0
+
+- name: Prepare the bootstrap
+  ansible.builtin.set_fact:
+    k0s_leader: "{{ (groups['k0s_controllers'] | default([])) | first }}"
+    k0s_cluster_exists: false
+    k0s_bootstrap_mode: true
+  when: not (k0s_cluster_exists | default(false))
+
+- name: Add the leader to the k0s_leader group
+  ansible.builtin.add_host:
+    name: "{{ k0s_leader }}"
+    groups: [k0s_leader]
+  changed_when: false  # only changes the in-memory inventory
+
+- name: List the etcd members
+  ansible.builtin.command: /usr/local/bin/k0s etcd member-list
+  delegate_to: "{{ k0s_leader }}"
+  become: true
+  register: preflight_etcd
+  changed_when: false
+  when: k0s_cluster_exists
+
+- name: Record the etcd members
+  ansible.builtin.set_fact:
+    k0s_etcd_members: "{{ (preflight_etcd.stdout | from_json).members | default({}) }}"
+  when: k0s_cluster_exists
+
+- name: Decide whether the controller join is deferred
+  ansible.builtin.set_fact:
+    k0s_etcd_members_outside: >-
+      {{ k0s_etcd_members | default({}) | list | difference((groups['k0s_controllers'] | default([]))) }}
+    k0s_controller_join_deferred: >-
+      {{ (k0s_etcd_members | default({}) | list | difference((groups['k0s_controllers'] | default([])))) | length > 0
+         and ((groups['k0s_controllers'] | default([])) | difference(k0s_etcd_members | default({}) | list)) | length > 0 }}
+
+- name: Warn that the controller join is deferred
+  ansible.builtin.debug:
+    msg: >-
+      etcd still has members outside the inventory ({{ k0s_etcd_members_outside | join(', ') }}).
+      New controllers join in the next run, after the prune (-e k0s_prune=true)
+      removes those members (ADR-007).
+  when: k0s_controller_join_deferred
+
+- name: Preflight summary
+  ansible.builtin.debug:
+    msg:
+      leader: "{{ k0s_leader }}"
+      mode: "{{ 'bootstrap' if k0s_bootstrap_mode else 'existing cluster' }}"
+      unreachable: "{{ k0s_unreachable_active }}"
+      etcd_members: "{{ k0s_etcd_members | default({}) | list }}"
+      controller_join_deferred: "{{ k0s_controller_join_deferred }}"
+      prune: "{{ k0s_prune | bool }}"

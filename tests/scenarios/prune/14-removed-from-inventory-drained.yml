@@ -1,0 +1,12 @@
+description: A host removed from the inventory (no decommission) and still Ready is drained before deletion
+input:
+  groups: {k0s_controllers: [cp1], k0s_workers: [w1, w2]}
+  nodes: [{name: w1, ready: true}, {name: w2, ready: true}, {name: w3, ready: true}]
+  etcd_members: {cp1: "https://10.21.0.1:2380"}
+  etcd_health: {cp1: true}
+  prune: true
+  unreachable: []
+expect:
+  workers: [{name: w3, ready: true, drain: true}]
+  members: [cp1, w1, w2]
+  no_errors: true

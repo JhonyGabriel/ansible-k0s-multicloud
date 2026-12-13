@@ -1,0 +1,102 @@
+---
+# site.yml step 5 (serial: 1). For each controller in the inventory:
+#   - existing: keeps the service up and, if k0s.yaml changed (SANs), restarts
+#     it and waits for the API and etcd before moving on (ADR-008);
+#   - new: joins with a 1-hour token, deleted right after (ADR-007).
+
+- name: Classify the controller
+  ansible.builtin.set_fact:
+    k0s_is_new_controller: >-
+      {{ inventory_hostname != hostvars['localhost'].k0s_leader
+         and not (k0s_has_data | bool) }}
+
+- name: Defer the join (an etcd member is outside the inventory)
+  ansible.builtin.debug:
+    msg: "{{ inventory_hostname }}: join deferred to the next run, after the prune."
+  when:
+    - k0s_is_new_controller
+    - hostvars['localhost'].k0s_controller_join_deferred | bool
+
+- name: Stop processing the deferred host
+  ansible.builtin.meta: end_host
+  when:
+    - k0s_is_new_controller
+    - hostvars['localhost'].k0s_controller_join_deferred | bool
+
+- name: Render the configuration
+  ansible.builtin.include_tasks: config.yml
+
+- name: Keep the existing controller up
+  when: not k0s_is_new_controller
+  block:
+    - name: Ensure the service is enabled and running
+      ansible.builtin.systemd_service:
+        name: k0scontroller
+        enabled: true
+        state: started
+      register: k0s_controller_service
+
+    - name: Restart to apply the new k0s.yaml (one controller at a time)
+      ansible.builtin.systemd_service:
+        name: k0scontroller
+        state: restarted
+      when:
+        - k0s_config is changed
+        - k0s_controller_service is not changed
+
+    - name: Wait for the API
+      ansible.builtin.include_tasks: wait_api.yml
+      when: k0s_config is changed or k0s_controller_service is changed
+
+- name: Join the new controller
+  when: k0s_is_new_controller
+  block:
+    - name: Create a controller join token (1 hour)
+      ansible.builtin.command: "{{ k0s_bin }} token create --role=controller --expiry=1h"
+      delegate_to: "{{ hostvars['localhost'].k0s_leader }}"
+      register: k0s_join_token
+      changed_when: false
+      no_log: true
+
+    - name: Write the token on the host
+      ansible.builtin.copy:
+        content: "{{ k0s_join_token.stdout | trim }}\n"
+        dest: "{{ k0s_token_file }}"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+
+    - name: Install the controller service
+      ansible.builtin.command: >-
+        {{ k0s_bin }} install controller --config {{ k0s_config_file }}
+        --token-file {{ k0s_token_file }}
+      args:
+        creates: /etc/systemd/system/k0scontroller.service
+
+    - name: Start the controller
+      ansible.builtin.systemd_service:
+        name: k0scontroller
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: Wait for the API
+      ansible.builtin.include_tasks: wait_api.yml
+
+    - name: Wait for the host to join etcd
+      ansible.builtin.command: "{{ k0s_bin }} etcd member-list"
+      delegate_to: "{{ hostvars['localhost'].k0s_leader }}"
+      register: k0s_members
+      changed_when: false
+      retries: 24
+      delay: 5
+      until: >-
+        k0s_members.rc == 0 and
+        inventory_hostname in ((k0s_members.stdout | from_json).members | default({}))
+
+  always:
+    - name: Delete the token
+      ansible.builtin.file:
+        path: "{{ k0s_token_file }}"
+        state: absent

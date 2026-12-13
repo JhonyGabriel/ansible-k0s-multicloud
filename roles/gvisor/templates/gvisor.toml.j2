@@ -1,0 +1,5 @@
+# Managed by Ansible (gvisor role, ADR-016). k0s reads the files in
+# /etc/k0s/containerd.d and reloads containerd when they change.
+version = 3
+[plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runsc]
+  runtime_type = "io.containerd.runsc.v1"

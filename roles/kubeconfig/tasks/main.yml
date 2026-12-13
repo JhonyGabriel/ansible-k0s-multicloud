@@ -1,0 +1,33 @@
+---
+# site.yml step 11: copies the admin kubeconfig to the Ansible machine, pointing
+# at the leader's public IP (ADR-008). The file holds admin credentials: mode
+# 600 and ignored by git.
+
+- name: Read the admin kubeconfig
+  ansible.builtin.command: "{{ k0s_bin }} kubeconfig admin"
+  register: kubeconfig_admin
+  changed_when: false
+  no_log: true
+
+- name: Create the local directory
+  ansible.builtin.file:
+    path: "{{ kubeconfig_path | dirname }}"
+    state: directory
+    mode: "0700"
+  delegate_to: localhost
+  become: false
+
+- name: Write the local kubeconfig
+  ansible.builtin.copy:
+    content: >-
+      {{ kubeconfig_admin.stdout
+         | regex_replace('server: https://[^\s]+', 'server: https://' ~ ansible_host ~ ':6443') }}
+    dest: "{{ kubeconfig_path }}"
+    mode: "0600"
+  delegate_to: localhost
+  become: false
+  no_log: true
+
+- name: Show the kubeconfig path
+  ansible.builtin.debug:
+    msg: "admin kubeconfig: {{ kubeconfig_path }} (KUBECONFIG={{ kubeconfig_path }} kubectl get nodes)"

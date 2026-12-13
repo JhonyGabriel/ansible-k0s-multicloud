@@ -1,0 +1,13 @@
+description: A worker outside the inventory without k0s_prune only warns and stays in the cluster
+input:
+  groups: {k0s_controllers: [cp1], k0s_workers: [w1]}
+  nodes: [{name: w1, ready: true}, {name: w2, ready: true}]
+  etcd_members: {cp1: "https://10.21.0.1:2380"}
+  prune: false
+expect:
+  workers: []
+  controllers: []
+  waiting: [w2]
+  warnings_contain: ["w2", "k0s_prune=true"]
+  members: [cp1, w1, w2]
+  no_errors: true

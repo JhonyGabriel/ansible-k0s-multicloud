@@ -1,0 +1,14 @@
+description: Removing two workers with k0s_prune_max=1 is refused before any action
+input:
+  groups: {k0s_controllers: [cp1], k0s_workers: []}
+  nodes: [{name: w1, ready: true}, {name: w2, ready: false}]
+  etcd_members: {cp1: "https://10.21.0.1:2380"}
+  etcd_health: {cp1: true}
+  prune: true
+  prune_max: 1
+expect:
+  workers: []
+  controllers: []
+  waiting: [w1, w2]
+  errors_contain: ["above k0s_prune_max=1", "Nothing was removed"]
+  members: [cp1, w1, w2]

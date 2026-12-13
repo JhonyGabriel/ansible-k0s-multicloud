@@ -1,0 +1,7 @@
+# expect: fail Invalid global variables
+# extra: -e k0s_prune_max=0
+all:
+  children:
+    k0s_controllers:
+      hosts:
+        cp1: { ansible_host: 198.51.100.10, mesh_ip: 10.21.0.1 }

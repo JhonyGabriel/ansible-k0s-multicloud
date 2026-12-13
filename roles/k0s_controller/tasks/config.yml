@@ -1,0 +1,18 @@
+---
+- name: Create /etc/k0s
+  ansible.builtin.file:
+    path: /etc/k0s
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Render k0s.yaml
+  ansible.builtin.template:
+    src: k0s.yaml.j2
+    dest: "{{ k0s_config_file }}"
+    owner: root
+    group: root
+    mode: "0600"
+    validate: "{{ k0s_bin }} config validate --config %s"
+  register: k0s_config

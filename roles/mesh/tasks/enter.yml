@@ -1,0 +1,74 @@
+---
+# site.yml step 2: brings the active hosts into the mesh and keeps the ones
+# waiting for prune or decommission. Runs on reachable hosts (active and
+# decommission).
+
+- name: Skip a decommission host that is not in the mesh (already clean or never joined)
+  ansible.builtin.meta: end_host
+  when:
+    - inventory_hostname in (groups['k0s_decommission'] | default([]))
+    - inventory_hostname not in (hostvars['localhost'].mesh_peers | default({}, true))
+
+- name: Install WireGuard and nftables
+  ansible.builtin.apt:
+    name: "{{ mesh_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 86400
+
+- name: Create /etc/wireguard
+  ansible.builtin.file:
+    path: /etc/wireguard
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Generate the private key (only if missing; it never leaves the host)
+  ansible.builtin.shell: umask 077 && wg genkey > /etc/wireguard/private.key
+  args:
+    creates: /etc/wireguard/private.key
+
+- name: Read the public key
+  ansible.builtin.shell: wg pubkey < /etc/wireguard/private.key
+  register: mesh_pubkey
+  changed_when: false
+
+- name: Store the public key
+  ansible.builtin.set_fact:
+    mesh_public_key: "{{ mesh_pubkey.stdout | trim }}"
+
+- name: Add the active hosts to the state
+  ansible.builtin.set_fact:
+    mesh_enter_result: >-
+      {{ hostvars['localhost'].mesh_peers | default({}, true)
+         | k0s_mesh_enter(groups, hostvars, groups['k0s_reachable'] | default([])) }}
+  run_once: true
+  delegate_to: localhost
+  delegate_facts: true
+
+- name: Warn about hosts left out of the mesh
+  ansible.builtin.debug:
+    msg: "{{ hostvars['localhost'].mesh_enter_result.warnings }}"
+  run_once: true
+  when: hostvars['localhost'].mesh_enter_result.warnings | length > 0
+
+- name: Write the state
+  ansible.builtin.include_tasks: state.yml
+  vars:
+    mesh_state_new: "{{ hostvars['localhost'].mesh_enter_result.peers }}"
+
+- name: Configure the firewall and WireGuard
+  ansible.builtin.include_tasks: config.yml
+
+- name: Ping the other reachable mesh hosts
+  ansible.builtin.command: ping -c 1 -W 2 {{ mesh_peers_now[item].mesh_ip }}
+  loop: >-
+    {{ (groups['k0s_reachable'] | default([]))
+       | intersect(mesh_peers_now | list)
+       | difference([inventory_hostname]) }}
+  register: mesh_ping
+  changed_when: false
+  retries: "{{ mesh_ping_retries }}"
+  delay: "{{ mesh_ping_delay }}"
+  until: mesh_ping.rc == 0

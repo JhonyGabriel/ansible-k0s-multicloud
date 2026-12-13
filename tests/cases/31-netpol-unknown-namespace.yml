@@ -1,0 +1,7 @@
+# expect: fail whose keys are in onprem_namespaces
+# extra-json: {"onprem_namespaces": ["app"], "onprem_netpol_allow": {"other": {}}}
+all:
+  children:
+    k0s_controllers:
+      hosts:
+        cp1: { ansible_host: 198.51.100.10, mesh_ip: 10.21.0.1 }

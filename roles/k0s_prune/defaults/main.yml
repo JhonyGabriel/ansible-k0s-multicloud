@@ -1,0 +1,5 @@
+---
+k0s_bin: /usr/local/bin/k0s
+k0s_kubectl: "{{ k0s_bin }} kubectl"
+k0s_drain_timeout: 300s
+k0s_etcd_pki: /var/lib/k0s/pki/etcd

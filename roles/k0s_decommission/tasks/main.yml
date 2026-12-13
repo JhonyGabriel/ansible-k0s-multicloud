@@ -1,0 +1,88 @@
+---
+# site.yml step 9: cleans the reachable hosts of the k0s_decommission group
+# (ADR-010). It only acts on a host that already left the cluster: if it is
+# still a node or an etcd member, the prune is missing (-e k0s_prune=true).
+# An already clean host joins the k0s_decommissioned group with no change.
+
+- name: Check whether the host is still in the cluster
+  ansible.builtin.set_fact:
+    decom_in_cluster: >-
+      {{ inventory_hostname in (hostvars['localhost'].k0s_cluster_members | default([])) }}
+
+- name: Warn that the host is still in the cluster
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }} is still part of the cluster: run with -e k0s_prune=true
+      to remove it before the k0s reset.
+  when: decom_in_cluster | bool
+
+- name: Stop processing the host still in the cluster
+  ansible.builtin.meta: end_host
+  when: decom_in_cluster | bool
+
+- name: Look for k0s and mesh leftovers
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop: "{{ k0s_decommission_paths }}"
+  register: decom_paths
+
+- name: Look for wg0 and the mesh table
+  ansible.builtin.shell: |
+    ip link show wg0 >/dev/null 2>&1 && echo wg0
+    nft list table inet k0s_mesh >/dev/null 2>&1 && echo nft
+    true
+  register: decom_live
+  changed_when: false
+
+- name: Decide whether there is anything to clean
+  ansible.builtin.set_fact:
+    decom_dirty: >-
+      {{ (decom_paths.results | selectattr('stat.exists') | list | length > 0)
+         or (decom_live.stdout | trim | length > 0) }}
+
+- name: Clean the host
+  when: decom_dirty | bool
+  block:
+    - name: Stop k0s
+      ansible.builtin.command: "{{ k0s_bin }} stop"
+      when: decom_paths.results[2].stat.exists
+      changed_when: true
+      failed_when: false
+
+    - name: Run k0s reset
+      ansible.builtin.command: "{{ k0s_bin }} reset"
+      when: decom_paths.results[2].stat.exists and decom_paths.results[0].stat.exists
+      changed_when: true
+
+    - name: Stop wg0 and the mesh firewall
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: stopped
+        enabled: false
+      loop: [wg-quick@wg0, k0s-mesh-nftables]
+      failed_when: false
+
+    - name: Remove any remaining interface and table
+      ansible.builtin.shell: |
+        ip link del wg0 2>/dev/null || true
+        nft delete table inet k0s_mesh 2>/dev/null || true
+      changed_when: true
+
+    - name: Delete the k0s and mesh files
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: "{{ k0s_decommission_paths }}"
+
+    - name: Reload systemd
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+    - name: Reboot the host
+      ansible.builtin.reboot:
+        reboot_timeout: 600
+
+- name: Mark the host as clean
+  ansible.builtin.group_by:
+    key: k0s_decommissioned
+  changed_when: false

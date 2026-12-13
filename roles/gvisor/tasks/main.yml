@@ -1,0 +1,103 @@
+---
+# site.yml step 6, before the join: the gVisor runtime (runsc) on every worker
+# (ADR-016). Pods pick the runtime through the "gvisor" RuntimeClass, created in
+# step 7, and the admission policies require it outside the exempt namespaces.
+#
+# Each version lives in {{ gvisor_install_dir }}/<version>, linked from
+# {{ gvisor_bin_dir }}. runsc finds its gvisor-bin/ helpers through the real
+# path of the executable.
+
+- name: Set the version paths
+  ansible.builtin.set_fact:
+    gvisor_version_dir: "{{ gvisor_install_dir }}/{{ gvisor_version }}"
+    gvisor_arch: "{{ gvisor_arch_map[ansible_architecture] }}"
+
+- name: Check whether the version is already installed
+  ansible.builtin.stat:
+    path: "{{ gvisor_version_dir }}/runsc"
+  register: gvisor_installed
+
+- name: Install the version
+  when: not gvisor_installed.stat.exists
+  block:
+    - name: Install bzip2
+      ansible.builtin.apt:
+        name: bzip2
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Read the package checksum
+      ansible.builtin.uri:
+        url: "{{ gvisor_release_url }}/{{ gvisor_arch }}/gvisor.tar.bz2.sha512"
+        return_content: true
+      register: gvisor_sum
+      delegate_to: localhost
+      become: false
+      check_mode: false
+
+    - name: Refuse a missing or malformed checksum
+      ansible.builtin.assert:
+        that: gvisor_sum.content.split() | first | default('') is match('^[0-9a-f]{128}$')
+        fail_msg: "Invalid checksum in {{ gvisor_release_url }}/{{ gvisor_arch }}/gvisor.tar.bz2.sha512"
+        quiet: true
+
+    - name: Create the version directory
+      ansible.builtin.file:
+        path: "{{ gvisor_version_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Download the package (checksum verified)
+      ansible.builtin.get_url:
+        url: "{{ gvisor_release_url }}/{{ gvisor_arch }}/gvisor.tar.bz2"
+        dest: "{{ gvisor_install_dir }}/gvisor-{{ gvisor_version }}.tar.bz2"
+        checksum: "sha512:{{ gvisor_sum.content.split() | first }}"
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Extract the package
+      ansible.builtin.unarchive:
+        src: "{{ gvisor_install_dir }}/gvisor-{{ gvisor_version }}.tar.bz2"
+        dest: "{{ gvisor_version_dir }}"
+        remote_src: true
+        owner: root
+        group: root
+
+    - name: Delete the package
+      ansible.builtin.file:
+        path: "{{ gvisor_install_dir }}/gvisor-{{ gvisor_version }}.tar.bz2"
+        state: absent
+
+- name: Link the version's binaries
+  ansible.builtin.file:
+    src: "{{ gvisor_version_dir }}/{{ item }}"
+    dest: "{{ gvisor_bin_dir }}/{{ item }}"
+    state: link
+    force: true
+  loop: [runsc, containerd-shim-runsc-v1]
+
+- name: Check runsc
+  ansible.builtin.command: "{{ gvisor_bin_dir }}/runsc --version"
+  register: gvisor_runsc_version
+  changed_when: false
+  failed_when: gvisor_runsc_version.rc != 0 or gvisor_version not in gvisor_runsc_version.stdout
+
+- name: Create the k0s containerd drop-in directory
+  ansible.builtin.file:
+    path: "{{ gvisor_containerd_dropin | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Register the runsc runtime in the k0s containerd
+  ansible.builtin.template:
+    src: gvisor.toml.j2
+    dest: "{{ gvisor_containerd_dropin }}"
+    owner: root
+    group: root
+    mode: "0644"

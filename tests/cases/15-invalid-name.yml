@@ -1,0 +1,9 @@
+# expect: fail W_1: invalid name
+all:
+  children:
+    k0s_controllers:
+      hosts:
+        cp1: { ansible_host: 198.51.100.10, mesh_ip: 10.21.0.1 }
+    k0s_workers:
+      hosts:
+        W_1: { ansible_host: 198.51.100.20, mesh_ip: 10.21.0.11 }

@@ -1,0 +1,9 @@
+---
+k0s_arch_map:
+  x86_64: amd64
+  aarch64: arm64
+
+k0s_sysctls:
+  net.ipv4.ip_forward: 1
+  net.bridge.bridge-nf-call-iptables: 1
+  net.bridge.bridge-nf-call-ip6tables: 1

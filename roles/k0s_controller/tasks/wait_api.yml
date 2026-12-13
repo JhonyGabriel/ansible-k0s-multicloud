@@ -1,0 +1,8 @@
+---
+- name: Wait for this controller's API and etcd to be ready
+  ansible.builtin.command: "{{ k0s_bin }} kubectl get --raw=/readyz"
+  register: k0s_readyz
+  changed_when: false
+  retries: "{{ k0s_api_wait_retries }}"
+  delay: "{{ k0s_api_wait_delay }}"
+  until: k0s_readyz.rc == 0

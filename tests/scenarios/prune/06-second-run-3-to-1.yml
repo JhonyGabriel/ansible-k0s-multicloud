@@ -1,0 +1,13 @@
+description: Second run of the 3 -> 1 reduction, with cp1 healthy
+input:
+  groups: {k0s_controllers: [cp1], k0s_workers: [w1]}
+  nodes: [{name: w1, ready: true}]
+  etcd_members: {cp1: "https://10.21.0.1:2380", cp3: "https://10.21.0.3:2380"}
+  controlnodes: [cp1, cp3]
+  etcd_health: {cp1: true, cp3: true}
+  prune: true
+  prune_max: 1
+expect:
+  controllers: [{name: cp3, peer_address: 10.21.0.3}]
+  members: [cp1, w1]
+  no_errors: true

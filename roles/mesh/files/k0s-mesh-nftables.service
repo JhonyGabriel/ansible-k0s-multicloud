@@ -1,0 +1,19 @@
+# Managed by Ansible (mesh role).
+# Loads only the inet k0s_mesh table. It does not use Ubuntu's nftables.service,
+# because the default /etc/nftables.conf runs "flush ruleset" and would wipe the
+# Cilium and kubelet rules.
+[Unit]
+Description=k0s mesh firewall (inet k0s_mesh table)
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target wg-quick@wg0.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/k0s-mesh/k0s_mesh.nft
+ExecStop=/usr/sbin/nft delete table inet k0s_mesh
+
+[Install]
+WantedBy=multi-user.target

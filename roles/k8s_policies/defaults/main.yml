@@ -1,0 +1,9 @@
+---
+k0s_bin: /usr/local/bin/k0s
+k0s_kubectl: "{{ k0s_bin }} kubectl"
+k8s_onprem_label_key: topology.kubernetes.io/zone
+k8s_onprem_label_value: onprem
+k8s_onprem_taint: zone=onprem:NoSchedule
+k8s_policies_dir: /etc/k0s/policies
+# DaemonSets an on-prem node cannot work without: they must tolerate the taint.
+k8s_onprem_required_daemonsets: [cilium, konnectivity-agent]

@@ -1,0 +1,7 @@
+---
+k0s_bin: /usr/local/bin/k0s
+k0s_token_file: /etc/k0s/join-token
+k0s_node_ready_timeout: 600s
+k0s_system_ready_timeout: 600s
+k0s_onprem_label: topology.kubernetes.io/zone=onprem
+k0s_onprem_taint: zone=onprem:NoSchedule

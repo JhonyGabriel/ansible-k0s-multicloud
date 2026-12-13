@@ -1,0 +1,10 @@
+description: A powered-off worker (NotReady) is removed; the role skips its drain
+input:
+  groups: {k0s_controllers: [cp1], k0s_workers: [w1]}
+  nodes: [{name: w1, ready: true}, {name: w2, ready: false}]
+  etcd_members: {cp1: "https://10.21.0.1:2380"}
+  etcd_health: {cp1: true}
+  prune: true
+expect:
+  workers: [{name: w2, ready: false, drain: false}]
+  no_errors: true

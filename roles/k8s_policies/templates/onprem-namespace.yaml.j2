@@ -1,0 +1,62 @@
+# {{ ansible_managed }}
+# On-prem namespace "{{ ns }}" (ADR-013): Pod Security restricted, deny all by
+# default, DNS allowed, plus the rules in onprem_netpol_allow.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ ns }}
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+# Careful: in Cilium, "ingress: [{}]" and "egress: [{}]" deny everything
+# (the opposite of the same snippet in a NetworkPolicy).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: onprem-default-deny
+  namespace: {{ ns }}
+spec:
+  endpointSelector: {}
+  ingress:
+    - {}
+  egress:
+    - {}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: onprem-allow-dns
+  namespace: {{ ns }}
+spec:
+  endpointSelector: {}
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: ANY
+{% set allow = onprem_netpol_allow[ns] | default({}) %}
+{% if allow.ingress | default([]) or allow.egress | default([]) %}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: onprem-allow
+  namespace: {{ ns }}
+spec:
+  endpointSelector: {}
+{% if allow.ingress | default([]) %}
+  ingress:
+    {{ allow.ingress | to_nice_yaml(indent=2) | indent(4) }}
+{% endif %}
+{% if allow.egress | default([]) %}
+  egress:
+    {{ allow.egress | to_nice_yaml(indent=2) | indent(4) }}
+{% endif %}
+{% endif %}

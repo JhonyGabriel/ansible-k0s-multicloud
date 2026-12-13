@@ -1,0 +1,9 @@
+# expect: fail expected host:port
+all:
+  children:
+    k0s_controllers:
+      hosts:
+        cp1: { ansible_host: 198.51.100.10, mesh_ip: 10.21.0.1 }
+    k0s_workers:
+      hosts:
+        w1: { ansible_host: 203.0.113.10, mesh_ip: 10.21.0.11, wg_endpoint: home.example.net }

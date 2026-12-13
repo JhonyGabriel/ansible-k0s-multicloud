@@ -1,0 +1,47 @@
+---
+# Pinned versions (ADR-015): the playbook aborts if it finds another version installed.
+k0s_version: v1.36.8+k0s.0
+cilium_version: 1.20.5
+
+# Source of the k0s binary; the checksum comes from the release's sha256sums.txt.
+k0s_release_url: "https://github.com/k0sproject/k0s/releases/download/{{ k0s_version | urlencode }}"
+
+# Kubernetes networking (ADR-004) and the local NLLB Envoy port (ADR-008).
+k0s_pod_cidr: 10.244.0.0/16
+k0s_service_cidr: 10.96.0.0/12
+k0s_nllb_api_port: 7443
+
+# Admin kubeconfig copied to the Ansible machine. It holds admin credentials:
+# it is written next to the inventory and ignored by git.
+kubeconfig_path: "{{ ansible_inventory_sources[0] | dirname }}/../kubeconfig/admin.conf"
+
+# WireGuard mesh (ADRs 003, 004, 006). The state file lives next to the
+# inventory, so each environment (and each private inventory) keeps its own.
+mesh_cidr: 10.21.0.0/24
+mesh_mtu: 1380
+wg_listen_port: 51820
+mesh_state_file: "{{ ansible_inventory_sources[0] | dirname }}/../state/mesh_peers.yml"
+
+# Safety switches (ADR-011). Pass them on the command line: -e k0s_bootstrap=true
+k0s_bootstrap: false
+k0s_prune: false
+k0s_prune_max: 1
+
+# On-prem isolation (ADR-013).
+onprem_namespaces: []
+onprem_netpol_allow: {}
+
+# gVisor on every worker (ADR-016). Outside the exempt namespaces every pod
+# needs runtimeClassName: gvisor. kube-system must stay in the list: the system
+# components (Cilium, konnectivity, NLLB) cannot run under gVisor.
+gvisor_version: "20261207.4"
+gvisor_release_url: "https://storage.googleapis.com/gvisor/releases/release/{{ gvisor_version }}"
+gvisor_exempt_namespaces: [kube-system]
+
+# Action of the admission policies (ADR-016): Deny rejects the pod; Warn only
+# warns (useful to migrate a cluster that already runs workloads).
+k8s_admission_action: Deny
+
+# Operating systems accepted by the preflight.
+k0s_supported_distributions: [Ubuntu]
+k0s_supported_releases: ["22.04", "24.04"]

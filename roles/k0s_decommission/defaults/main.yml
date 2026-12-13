@@ -1,0 +1,15 @@
+---
+k0s_bin: /usr/local/bin/k0s
+# Order matters: tasks/main.yml checks items 0 (/var/lib/k0s) and 2 (the binary).
+k0s_decommission_paths:
+  - /var/lib/k0s
+  - /etc/k0s
+  - /usr/local/bin/k0s
+  - /etc/systemd/system/k0scontroller.service
+  - /etc/systemd/system/k0sworker.service
+  - /etc/wireguard
+  - /etc/k0s-mesh
+  - /etc/systemd/system/k0s-mesh-nftables.service
+  - /opt/gvisor
+  - /usr/local/bin/runsc
+  - /usr/local/bin/containerd-shim-runsc-v1

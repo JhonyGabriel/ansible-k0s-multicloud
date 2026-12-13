@@ -1,0 +1,8 @@
+---
+gvisor_install_dir: /opt/gvisor
+gvisor_bin_dir: /usr/local/bin
+gvisor_containerd_dropin: /etc/k0s/containerd.d/gvisor.toml
+# Architecture name in the gVisor release paths.
+gvisor_arch_map:
+  x86_64: x86_64
+  aarch64: aarch64

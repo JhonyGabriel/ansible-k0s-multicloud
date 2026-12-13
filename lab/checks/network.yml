@@ -1,0 +1,104 @@
+---
+# Network acceptance criteria from docs/design.md, checked on the lab VMs:
+#   - wg0 with MTU {{ mesh_mtu }} on every host
+#   - number of wg0 peers equal to the state file (minus the host itself)
+#   - ping between every mesh_ip
+#   - from a worker, ports 2380, 9443 and 10250 of other hosts do not answer over wg0
+#
+# So the port test is meaningful before k0s exists (milestone 2), each host
+# opens a temporary listener (120 s, bound to mesh_ip) on ports nothing listens
+# on. Before testing the block, it checks that the port answers locally.
+#
+# Usage: lab/lab.sh check
+
+- name: Read the mesh state file
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Load the state
+      ansible.builtin.include_vars:
+        file: "{{ mesh_state_file }}"
+        name: lab_state
+
+- name: Check the mesh
+  hosts: k0s_controllers:k0s_workers
+  gather_facts: false
+  become: true
+  vars:
+    lab_active: "{{ groups['k0s_controllers'] + groups['k0s_workers'] }}"
+    lab_others: "{{ lab_active | difference([inventory_hostname]) }}"
+    lab_forbidden_ports: [2380, 9443, 10250]
+    lab_state_peers: "{{ hostvars['localhost'].lab_state.mesh_peers | default({}, true) }}"
+  tasks:
+    - name: wg0 MTU
+      ansible.builtin.command: cat /sys/class/net/wg0/mtu
+      register: lab_mtu
+      changed_when: false
+      failed_when: lab_mtu.rc != 0 or (lab_mtu.stdout | int) != (mesh_mtu | int)
+      ignore_errors: true
+
+    - name: wg0 peers match the state
+      ansible.builtin.command: wg show wg0 peers
+      register: lab_peers
+      changed_when: false
+      failed_when: >-
+        lab_peers.rc != 0 or
+        (lab_peers.stdout_lines | length) != (lab_state_peers.keys() | difference([inventory_hostname]) | length)
+      ignore_errors: true
+
+    - name: Ping the other mesh IPs
+      ansible.builtin.command: ping -c 2 -W 2 {{ hostvars[item].mesh_ip }}
+      loop: "{{ lab_others }}"
+      register: lab_ping
+      changed_when: false
+      retries: 5
+      delay: 3
+      until: lab_ping.rc == 0
+      ignore_errors: true
+
+    - name: Open temporary listeners on the free ports
+      ansible.builtin.shell: |
+        ss -Hltn "sport = :{{ item }}" | grep -q . && exit 0
+        nohup timeout 120 python3 -c '
+        import socket, sys
+        s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((sys.argv[1], int(sys.argv[2])))
+        s.listen()
+        while True:
+            s.accept()[0].close()
+        ' {{ mesh_ip }} {{ item }} >/dev/null 2>&1 &
+      loop: "{{ lab_forbidden_ports }}"
+      changed_when: false
+
+    - name: Ports answer on the host itself (test control)
+      ansible.builtin.wait_for:
+        host: "{{ mesh_ip }}"
+        port: "{{ item }}"
+        timeout: 10
+      loop: "{{ lab_forbidden_ports }}"
+      register: lab_local
+      ignore_errors: true
+
+    - name: Ports blocked from the workers
+      ansible.builtin.command: >-
+        timeout 3 bash -c '</dev/tcp/{{ hostvars[item.0].mesh_ip }}/{{ item.1 }}'
+      loop: "{{ lab_others | product(lab_forbidden_ports) | list }}"
+      loop_control:
+        label: "{{ item.0 }}:{{ item.1 }}"
+      register: lab_blocked
+      changed_when: false
+      failed_when: lab_blocked.rc == 0
+      ignore_errors: true
+      when: inventory_hostname in groups['k0s_workers']
+
+    - name: Result
+      ansible.builtin.assert:
+        that:
+          - not (lab_mtu.failed | default(false))
+          - not (lab_peers.failed | default(false))
+          - not (lab_ping.failed | default(false))
+          - not (lab_local.failed | default(false))
+          - not (lab_blocked.failed | default(false))
+        fail_msg: "{{ inventory_hostname }}: some checks above failed"
+        success_msg: "{{ inventory_hostname }}: network ok"

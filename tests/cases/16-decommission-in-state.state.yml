@@ -1,0 +1,4 @@
+mesh_peers:
+  cp1: { role: controller, mesh_ip: 10.21.0.1 }
+  w1: { role: worker, mesh_ip: 10.21.0.11 }
+  w3: { role: worker, mesh_ip: 10.21.0.13 }

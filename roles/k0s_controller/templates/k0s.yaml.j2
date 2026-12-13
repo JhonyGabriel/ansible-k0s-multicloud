@@ -1,0 +1,91 @@
+# {{ ansible_managed }}
+# Same on every controller, except api.address and etcd.peerAddress.
+{% set sans = [] %}
+{% for h in groups['k0s_controllers'] | default([]) %}
+{%   set _ = sans.extend([hostvars[h].ansible_host | string, hostvars[h].mesh_ip | string]) %}
+{% endfor %}
+apiVersion: k0s.k0sproject.io/v1beta1
+kind: ClusterConfig
+metadata:
+  name: k0s
+spec:
+  api:
+    address: {{ mesh_ip }}
+    port: 6443
+    k0sApiPort: 9443
+    # Public and mesh IPs of every controller (ADR-008).
+    sans:
+{% for san in sans | unique | sort %}
+      - {{ san }}
+{% endfor %}
+    extraArgs:
+      enable-admission-plugins: NodeRestriction
+  storage:
+    type: etcd
+    etcd:
+      peerAddress: {{ mesh_ip }}
+  network:
+    provider: custom
+    podCIDR: {{ k0s_pod_cidr }}
+    serviceCIDR: {{ k0s_service_cidr }}
+    kubeProxy:
+      disabled: true
+    nodeLocalLoadBalancing:
+      enabled: true
+      type: EnvoyProxy
+      envoyProxy:
+        apiServerBindPort: {{ k0s_nllb_api_port }}
+  extensions:
+    helm:
+      repositories:
+        - name: cilium
+          url: https://helm.cilium.io
+      charts:
+        - name: cilium
+          chartname: cilium/cilium
+          version: "{{ cilium_version }}"
+          namespace: kube-system
+          order: 0
+          values: |
+            routingMode: tunnel
+            tunnelProtocol: vxlan
+            kubeProxyReplacement: true
+{#            NLLB listens on 127.0.0.1 or on [::1], depending on what the host's
+              "localhost" resolves to (::1 on hosts with IPv6). With the name,
+              Cilium tries both. #}
+            k8sServiceHost: localhost
+            k8sServicePort: {{ k0s_nllb_api_port }}
+{#            gVisor (ADR-016): socket load balancing only applies to the host
+              namespace; gVisor pods have their own network stack and use the
+              per-packet path. Without this they cannot reach Services. #}
+            socketLB:
+              hostNamespaceOnly: true
+            ipam:
+              mode: kubernetes
+            # Mesh only: otherwise Cilium serves NodePorts on every interface,
+            # the public one included. An ingress (out of scope) must add the
+            # public interface explicitly.
+            devices: wg0
+            # wg0 MTU (ADR-006); Cilium subtracts the VXLAN overhead.
+            MTU: {{ mesh_mtu }}
+            hubble:
+              enabled: false
+            # Without this, configuration changes never reach the Cilium pods.
+            rollOutCiliumPods: true
+            operator:
+              rollOutPods: true
+              affinity:
+                # Never on an on-prem node (ADR-013).
+                nodeAffinity:
+                  requiredDuringSchedulingIgnoredDuringExecution:
+                    nodeSelectorTerms:
+                      - matchExpressions:
+                          - key: topology.kubernetes.io/zone
+                            operator: NotIn
+                            values: [onprem]
+                podAntiAffinity:
+                  requiredDuringSchedulingIgnoredDuringExecution:
+                    - topologyKey: kubernetes.io/hostname
+                      labelSelector:
+                        matchLabels:
+                          io.cilium/app: operator

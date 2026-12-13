@@ -1,0 +1,10 @@
+description: Never removes the last etcd member
+input:
+  groups: {k0s_controllers: [], k0s_workers: [w1]}
+  nodes: [{name: w1, ready: true}]
+  etcd_members: {cp1: "https://10.21.0.1:2380"}
+  prune: true
+  prune_max: 5
+expect:
+  controllers: []
+  errors_contain: ["last controller"]

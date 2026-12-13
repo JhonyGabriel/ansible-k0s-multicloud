@@ -1,0 +1,43 @@
+#!/usr/sbin/nft -f
+# {{ ansible_managed }}
+# Mesh firewall (ADR-009): filters only what comes in through wg0. Other
+# interfaces and the Cilium rules are left alone. The replace is atomic.
+{% set controllers = mesh_peers_now | k0s_mesh_ips('controller') %}
+{% set workers = mesh_peers_now | k0s_mesh_ips('worker') %}
+{% set all_peers = mesh_peers_now | k0s_mesh_ips %}
+
+table inet k0s_mesh
+delete table inet k0s_mesh
+
+table inet k0s_mesh {
+{% for name, ips in [('controllers', controllers), ('workers', workers), ('peers', all_peers)] %}
+	set {{ name }} {
+		type ipv4_addr
+{% if ips %}
+		elements = { {{ ips | join(', ') }} }
+{% endif %}
+	}
+
+{% endfor %}
+	chain input {
+		type filter hook input priority filter - 10; policy accept;
+		iifname != "wg0" accept
+		ct state established,related accept
+		ct state invalid drop
+
+		# everyone -> everyone
+		meta l4proto icmp accept
+		ip saddr @peers udp dport 8472 accept comment "Cilium VXLAN"
+		ip saddr @peers tcp dport 4240 accept comment "Cilium health"
+{% if mesh_me.role == 'controller' %}
+
+		# workers -> controllers
+		ip saddr @workers tcp dport { 6443, 8132 } accept comment "API and konnectivity"
+
+		# controllers -> controllers
+		ip saddr @controllers tcp dport { 2380, 6443, 8132, 9443 } accept comment "etcd, API, konnectivity, join"
+{% endif %}
+
+		counter drop
+	}
+}

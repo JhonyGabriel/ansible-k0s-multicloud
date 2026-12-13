@@ -1,0 +1,139 @@
+---
+# Cluster acceptance criteria (milestones 3 and 4), checked on the lab VMs:
+#   - every inventory worker is Ready
+#   - no IP outside the mesh in nodes, etcd, API endpoints and Cilium devices
+#     (in the lab, 10.0.2.15 is the VirtualBox NAT NIC)
+#   - no join token file left on the hosts
+#   - kubectl top nodes and kubectl logs on pods of different nodes
+#   - pods on different nodes reach each other (both directions)
+#   - gVisor (ADR-016): test pods run under runsc, resolve DNS and reach a
+#     Service; a pod without runtimeClassName is refused outside the exempt
+#     namespaces
+#
+# Usage: ANSIBLE_CONFIG=ansible.cfg ansible-playbook -i lab/inventory/hosts.yml tests/lab/cluster.yml
+
+- name: Token files
+  hosts: k0s_controllers:k0s_workers
+  gather_facts: false
+  become: true
+  tasks:
+    - name: No join token left behind
+      ansible.builtin.stat:
+        path: /etc/k0s/join-token
+      register: lab_token
+      failed_when: lab_token.stat.exists
+
+- name: Cluster
+  hosts: k0s_controllers[0]
+  gather_facts: false
+  become: true
+  vars:
+    k: /usr/local/bin/k0s kubectl
+    lab_workers: "{{ groups['k0s_workers'] }}"
+    lab_mesh_prefix: "{{ mesh_cidr | regex_replace('\\.0/24$', '.') }}"
+  tasks:
+    - name: Workers are Ready
+      ansible.builtin.command: "{{ k }} wait node/{{ item }} --for=condition=Ready --timeout=120s"
+      loop: "{{ lab_workers }}"
+      changed_when: false
+
+    - name: Read the node, etcd, API and Cilium IPs
+      ansible.builtin.shell: |
+        set -o pipefail
+        {{ k }} get nodes -o jsonpath='{range .items[*]}{.status.addresses[?(@.type=="InternalIP")].address}{"\n"}{end}' | sed 's/^/node /'
+        /usr/local/bin/k0s etcd member-list | python3 -c 'import json,sys; [print("etcd", u.split("//")[1].split(":")[0]) for u in json.load(sys.stdin)["members"].values()]'
+        {{ k }} get endpointslices -l kubernetes.io/service-name=kubernetes -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]}{"\n"}{end}' | sed 's/^/api /'
+        {{ k }} get ciliumnodes -o jsonpath='{range .items[*]}{.spec.addresses[?(@.type=="InternalIP")].ip}{"\n"}{end}' | sed 's/^/ciliumnode /'
+        {{ k }} -n kube-system exec ds/cilium -c cilium-agent -- cilium-dbg status | grep KubeProxyReplacement
+      args:
+        executable: /bin/bash
+      register: lab_ips
+      changed_when: false
+
+    - name: Mesh IPs only
+      ansible.builtin.assert:
+        that:
+          - lab_ips.stdout_lines | select('match', '^(node|etcd|api|ciliumnode) ') | reject('search', ' ' ~ (lab_mesh_prefix | regex_escape)) | list | length == 0
+          - "'10.0.2.15' not in lab_ips.stdout"
+        fail_msg: "IP outside the mesh: {{ lab_ips.stdout_lines }}"
+        success_msg: "{{ lab_ips.stdout_lines }}"
+
+    - name: kubectl top nodes
+      ansible.builtin.command: "{{ k }} top nodes"
+      register: lab_top
+      changed_when: false
+      retries: 12
+      delay: 10
+      until: lab_top.rc == 0
+
+    - name: kubectl logs of Cilium on each worker (goes through konnectivity)
+      ansible.builtin.shell: |
+        set -o pipefail
+        pod=$({{ k }} -n kube-system get pods -l k8s-app=cilium --field-selector spec.nodeName={{ item }} -o name | head -1)
+        {{ k }} -n kube-system logs "$pod" -c cilium-agent --tail=1
+      args:
+        executable: /bin/bash
+      loop: "{{ lab_workers }}"
+      changed_when: false
+
+    - name: Create test pods, one per worker
+      ansible.builtin.shell: |
+        {{ k }} create namespace lab-test --dry-run=client -o yaml | {{ k }} apply -f -
+        {% for w in lab_workers %}
+        {{ k }} -n lab-test get pod echo-{{ w }} >/dev/null 2>&1 || {{ k }} -n lab-test run echo-{{ w }} \
+          --image=busybox:1.36 --restart=Never \
+          --labels=app=lab-echo --overrides='{"spec":{"runtimeClassName":"gvisor","nodeName":"{{ w }}"}}' -- httpd -f -p 8080 -h /
+        {% endfor %}
+        {{ k }} -n lab-test wait pod --all --for=condition=Ready --timeout=180s
+      changed_when: false
+
+    - name: Each worker's pod reaches every other worker's pod
+      ansible.builtin.shell: |
+        set -o pipefail
+        ip=$({{ k }} -n lab-test get pod echo-{{ item.1 }} -o jsonpath='{.status.podIP}')
+        {{ k }} -n lab-test exec echo-{{ item.0 }} -- wget -q -T 5 -O /dev/null "http://$ip:8080/etc/hostname"
+      args:
+        executable: /bin/bash
+      loop: "{{ lab_workers | product(lab_workers) | list }}"
+      loop_control:
+        label: "{{ item.0 }} -> {{ item.1 }}"
+      changed_when: false
+      when: item.0 != item.1
+
+    - name: Test pods run under gVisor
+      ansible.builtin.command: "{{ k }} -n lab-test exec echo-{{ item }} -- dmesg"
+      loop: "{{ lab_workers }}"
+      register: lab_dmesg
+      changed_when: false
+      failed_when: "'gVisor' not in lab_dmesg.stdout"
+
+    - name: A gVisor pod resolves DNS and reaches a Service (ClusterIP)
+      ansible.builtin.shell: |
+        set -o pipefail
+        {{ k }} -n lab-test get svc lab-echo >/dev/null 2>&1 || {{ k }} -n lab-test expose pod echo-{{ lab_workers[0] }} --name=lab-echo --port=8080
+        {{ k }} -n lab-test exec echo-{{ item }} -- nslookup kubernetes.default.svc.cluster.local
+        {{ k }} -n lab-test exec echo-{{ item }} -- wget -q -T 5 -O /dev/null http://lab-echo.lab-test.svc.cluster.local:8080/etc/hostname
+      args:
+        executable: /bin/bash
+      loop: "{{ lab_workers }}"
+      changed_when: false
+      register: lab_svc
+      retries: 3
+      delay: 5
+      until: lab_svc.rc == 0
+
+    - name: A pod without runtimeClassName is refused outside the exempt namespaces
+      ansible.builtin.command: >-
+        {{ k }} -n lab-test run lab-runc --image=busybox:1.36 --restart=Never --dry-run=server -- sleep 1
+      register: lab_runc
+      changed_when: false
+      failed_when: lab_runc.rc == 0 or 'k0s-gvisor-required' not in lab_runc.stderr
+
+    - name: A pod without runtimeClassName is accepted in kube-system
+      ansible.builtin.command: >-
+        {{ k }} -n kube-system run lab-runc --image=busybox:1.36 --restart=Never --dry-run=server -- sleep 1
+      changed_when: false
+
+    - name: Remove the test pods
+      ansible.builtin.command: "{{ k }} delete namespace lab-test --wait=false"
+      changed_when: false

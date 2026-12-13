@@ -1,0 +1,4 @@
+---
+mesh_packages: [wireguard-tools, nftables]
+mesh_ping_retries: 10
+mesh_ping_delay: 3

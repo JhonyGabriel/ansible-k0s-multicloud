@@ -1,0 +1,17 @@
+---
+- name: "Cordon {{ prune_worker.name }}"
+  ansible.builtin.command: "{{ k0s_kubectl }} cordon {{ prune_worker.name }}"
+  changed_when: true
+
+# Powered-off host (node NotReady or no SSH in this run): a drain would wait for
+# pods that never terminate. The node is deleted directly.
+- name: "Drain {{ prune_worker.name }}"
+  ansible.builtin.command: >-
+    {{ k0s_kubectl }} drain {{ prune_worker.name }} --ignore-daemonsets
+    --delete-emptydir-data --force --timeout={{ k0s_drain_timeout }}
+  when: prune_worker.drain | bool
+  changed_when: true
+
+- name: "Delete node {{ prune_worker.name }}"
+  ansible.builtin.command: "{{ k0s_kubectl }} delete node {{ prune_worker.name }}"
+  changed_when: true

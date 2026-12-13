@@ -1,0 +1,54 @@
+---
+# site.yml step 10: removes from the mesh the peers that already left the
+# cluster (ADRs 003 and 010). Runs on the reachable active hosts.
+#
+# Deciding needs to know who is in the cluster:
+#   - hostvars['localhost'].k0s_cluster_members, published by the prune; or
+#   - nobody, when there was no cluster at the start of this run.
+# Without that information, nobody leaves the mesh.
+
+- name: Decide whether the mesh exit can be computed
+  ansible.builtin.set_fact:
+    mesh_cluster_known: >-
+      {{ hostvars['localhost'].k0s_cluster_members is defined
+         or not (hostvars['localhost'].k0s_cluster_exists | bool) }}
+    mesh_cluster_members: >-
+      {{ hostvars['localhost'].k0s_cluster_members | default([]) }}
+
+- name: Warn that the mesh exit was skipped
+  ansible.builtin.debug:
+    msg: >-
+      The cluster exists, but this run did not list its members (run with
+      -e k0s_prune=true). No peer leaves the mesh now.
+  run_once: true
+  when: not mesh_cluster_known
+
+- name: Compute the peers that leave
+  ansible.builtin.set_fact:
+    mesh_leave_result: >-
+      {{ hostvars['localhost'].mesh_peers_now | default(hostvars['localhost'].mesh_peers | default({}, true), true)
+         | k0s_mesh_leave(groups, mesh_cluster_members,
+                          groups['k0s_reachable'] | default([]),
+                          groups['k0s_decommissioned'] | default([])) }}
+  run_once: true
+  delegate_to: localhost
+  delegate_facts: true
+  when: mesh_cluster_known
+
+- name: Remove the peers from the mesh
+  when:
+    - mesh_cluster_known
+    - hostvars['localhost'].mesh_leave_result.removed | length > 0
+  block:
+    - name: Report who leaves the mesh
+      ansible.builtin.debug:
+        msg: "Leaving the mesh: {{ hostvars['localhost'].mesh_leave_result.removed | join(', ') }}"
+      run_once: true
+
+    - name: Write the state
+      ansible.builtin.include_tasks: state.yml
+      vars:
+        mesh_state_new: "{{ hostvars['localhost'].mesh_leave_result.peers }}"
+
+    - name: Reconfigure the firewall and WireGuard
+      ansible.builtin.include_tasks: config.yml

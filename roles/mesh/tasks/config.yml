@@ -1,0 +1,115 @@
+---
+# Applies the firewall and WireGuard on the host from the current mesh state.
+# A host that is not in the state (a decommission that never joined) is left alone.
+
+- name: Read the current state
+  ansible.builtin.set_fact:
+    mesh_peers_now: "{{ hostvars['localhost'].mesh_peers_now }}"
+
+- name: Skip a host outside the mesh
+  ansible.builtin.meta: end_host
+  when: inventory_hostname not in mesh_peers_now
+
+- name: Build this host's configuration
+  ansible.builtin.set_fact:
+    mesh_me: "{{ mesh_peers_now[inventory_hostname] }}"
+    mesh_wg_peers: "{{ mesh_peers_now | k0s_wg_peers(inventory_hostname) }}"
+
+# Firewall first, so wg0 never comes up unfiltered.
+- name: Create /etc/k0s-mesh
+  ansible.builtin.file:
+    path: /etc/k0s-mesh
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Render the mesh nftables table
+  ansible.builtin.template:
+    src: k0s_mesh.nft.j2
+    dest: /etc/k0s-mesh/k0s_mesh.nft
+    owner: root
+    group: root
+    mode: "0644"
+    validate: nft -c -f %s
+  register: mesh_nft_file
+
+- name: Install the mesh firewall service
+  ansible.builtin.copy:
+    src: k0s-mesh-nftables.service
+    dest: /etc/systemd/system/k0s-mesh-nftables.service
+    owner: root
+    group: root
+    mode: "0644"
+  register: mesh_nft_unit
+
+- name: Enable the mesh firewall service
+  ansible.builtin.systemd_service:
+    name: k0s-mesh-nftables
+    enabled: true
+    state: started
+    daemon_reload: "{{ mesh_nft_unit is changed }}"
+
+- name: Check that the table is loaded
+  ansible.builtin.command: nft list table inet k0s_mesh
+  register: mesh_nft_live
+  changed_when: false
+  failed_when: false
+
+- name: Apply the table (atomic replace)
+  ansible.builtin.command: nft -f /etc/k0s-mesh/k0s_mesh.nft
+  when: mesh_nft_file is changed or mesh_nft_live.rc != 0
+  changed_when: true
+
+- name: Render wg0.conf
+  ansible.builtin.template:
+    src: wg0.conf.j2
+    dest: /etc/wireguard/wg0.conf
+    owner: root
+    group: root
+    mode: "0600"
+  register: mesh_wg_conf
+
+- name: Enable and start wg0
+  ansible.builtin.systemd_service:
+    name: wg-quick@wg0
+    enabled: true
+    state: started
+  register: mesh_wg_service
+
+# wg0.conf has no PrivateKey (PostUp sets it), and syncconf clears the
+# interface key when it is missing. awk reads the key from its file and injects
+# it, without passing it as a process argument.
+- name: Apply the peers without taking the interface down
+  ansible.builtin.shell: |
+    set -o pipefail
+    wg syncconf wg0 <(wg-quick strip wg0 | awk -v keyfile=/etc/wireguard/private.key '
+      { print }
+      /^\[Interface\]/ { getline key < keyfile; print "PrivateKey = " key }')
+  args:
+    executable: /bin/bash
+  when:
+    - mesh_wg_conf is changed
+    - mesh_wg_service is not changed
+  changed_when: true
+
+- name: Read the public key active on wg0
+  ansible.builtin.command: wg show wg0 public-key
+  register: mesh_wg_live_key
+  changed_when: false
+  failed_when: false
+
+- name: Restore the wg0 private key
+  ansible.builtin.command: wg set wg0 private-key /etc/wireguard/private.key
+  when: mesh_wg_live_key.stdout | trim != mesh_me.public_key
+  changed_when: true
+
+- name: Read the wg0 MTU
+  ansible.builtin.command: cat /sys/class/net/wg0/mtu
+  register: mesh_wg_mtu
+  changed_when: false
+
+- name: Fix the wg0 MTU (ADR-006)
+  ansible.builtin.command: ip link set dev wg0 mtu {{ mesh_mtu }}
+  when: mesh_wg_mtu.stdout | int != mesh_mtu | int
+  changed_when: true

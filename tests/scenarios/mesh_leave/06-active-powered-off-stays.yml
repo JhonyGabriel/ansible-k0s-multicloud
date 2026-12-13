@@ -1,0 +1,9 @@
+description: A powered-off active host stays in the mesh
+input:
+  current: {cp1: {role: controller}, w1: {role: worker}, w2: {role: worker}}
+  groups: {k0s_controllers: [cp1], k0s_workers: [w1, w2]}
+  cluster_members: [cp1, w1, w2]
+  reachable: [cp1, w1]
+  decommissioned: []
+expect:
+  removed: []

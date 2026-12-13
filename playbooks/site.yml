@@ -1,0 +1,149 @@
+---
+# Reconciles the k0s cluster with the inventory. Order and rules: docs/design.md,
+# section "site.yml flow". Each play starts only after the previous one has
+# finished on every host.
+#
+# Groups created by the preflight:
+#   k0s_reachable  hosts that answered over SSH in this run
+#   k0s_leader     the controller that coordinates the run
+# Summary facts live in hostvars['localhost'] (k0s_leader, k0s_cluster_exists, ...).
+
+# 1. preflight
+- name: "1. preflight: inventory"
+  hosts: localhost
+  gather_facts: false
+  any_errors_fatal: true
+  tags: [preflight, preflight_inventory]
+  tasks:
+    - name: preflight/inventory
+      ansible.builtin.import_role:
+        name: preflight
+        tasks_from: inventory
+
+- name: "1. preflight: hosts"
+  hosts: k0s_controllers:k0s_workers:k0s_decommission
+  gather_facts: false
+  become: true
+  tags: [preflight]
+  tasks:
+    - name: preflight/hosts
+      ansible.builtin.import_role:
+        name: preflight
+        tasks_from: hosts
+
+- name: "1. preflight: leader"
+  hosts: localhost
+  gather_facts: false
+  any_errors_fatal: true
+  tags: [preflight]
+  tasks:
+    - name: preflight/leader
+      ansible.builtin.import_role:
+        name: preflight
+        tasks_from: leader
+
+# 2. mesh: peers join (decommissioned hosts stay in the mesh until the reset)
+- name: "2. mesh: enter"
+  hosts: k0s_controllers:k0s_workers:k0s_decommission:&k0s_reachable
+  gather_facts: false
+  become: true
+  any_errors_fatal: true
+  tags: [mesh]
+  tasks:
+    - name: mesh/enter
+      ansible.builtin.import_role:
+        name: mesh
+        tasks_from: enter
+
+# 3. k0s prerequisites
+- name: "3. k0s_common"
+  hosts: k0s_controllers:k0s_workers:&k0s_reachable
+  gather_facts: false
+  become: true
+  tags: [k0s]
+  roles:
+    - k0s_common
+
+# 4. bootstrap (only when there is no cluster)
+- name: "4. k0s_controller: bootstrap"
+  hosts: k0s_leader
+  gather_facts: false
+  become: true
+  tags: [k0s]
+  tasks:
+    - name: k0s_controller/bootstrap
+      ansible.builtin.import_role:
+        name: k0s_controller
+        tasks_from: bootstrap
+
+# 5. controller join, one at a time
+- name: "5. k0s_controller: join"
+  hosts: k0s_controllers:&k0s_reachable
+  gather_facts: false
+  become: true
+  serial: 1
+  any_errors_fatal: true
+  tags: [k0s]
+  tasks:
+    - name: k0s_controller/join
+      ansible.builtin.import_role:
+        name: k0s_controller
+        tasks_from: join
+
+# 6. worker join (gVisor first, ADR-016)
+- name: "6. k0s_worker: join"
+  hosts: k0s_workers:&k0s_reachable
+  gather_facts: false
+  become: true
+  tags: [k0s]
+  roles:
+    - gvisor
+    - k0s_worker
+
+# 7. Kubernetes policies
+- name: "7. k8s_policies"
+  hosts: k0s_leader
+  gather_facts: false
+  become: true
+  tags: [policies]
+  roles:
+    - k8s_policies
+
+# 8. prune (only with k0s_prune=true)
+- name: "8. k0s_prune"
+  hosts: k0s_leader
+  gather_facts: false
+  become: true
+  tags: [prune]
+  roles:
+    - k0s_prune
+
+# 9. decommission of reachable hosts
+- name: "9. k0s_decommission"
+  hosts: k0s_decommission:&k0s_reachable
+  gather_facts: false
+  become: true
+  tags: [prune]
+  roles:
+    - k0s_decommission
+
+# 10. mesh: peers that already left the cluster leave
+- name: "10. mesh: leave"
+  hosts: k0s_controllers:k0s_workers:&k0s_reachable
+  gather_facts: false
+  become: true
+  tags: [mesh]
+  tasks:
+    - name: mesh/leave
+      ansible.builtin.import_role:
+        name: mesh
+        tasks_from: leave
+
+# 11. admin kubeconfig
+- name: "11. kubeconfig"
+  hosts: k0s_leader
+  gather_facts: false
+  become: true
+  tags: [kubeconfig]
+  roles:
+    - kubeconfig

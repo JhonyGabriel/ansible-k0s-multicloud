@@ -1,0 +1,163 @@
+---
+# On-prem isolation criteria (milestone 6), checked on the lab VMs.
+# Prerequisite: a worker with k0s_zone: onprem in the lab inventory and the
+# playbook run with the test namespace in onprem_namespaces:
+#
+#   lab/lab.sh play -e '{"onprem_namespaces": ["lab-onprem"]}'
+#   ANSIBLE_CONFIG=ansible.cfg ansible-playbook -i lab/inventory/hosts.yml tests/lab/onprem.yml
+#
+# Checks:
+#   - a pod without the toleration never lands on the on-prem node
+#   - cilium-operator never runs on the on-prem node
+#   - a privileged pod is refused in the on-prem namespace
+#   - a pod in the on-prem namespace resolves DNS and reaches nothing else
+#   - a worker's kubelet credentials cannot read the secret of a pod on another node
+
+- name: On-prem isolation
+  hosts: k0s_controllers[0]
+  gather_facts: false
+  become: true
+  vars:
+    k: /usr/local/bin/k0s kubectl
+    ns: lab-onprem
+    onprem_nodes: >-
+      {{ groups['k0s_workers'] | select('in', groups['k0s_workers'] | map('extract', hostvars)
+         | selectattr('k0s_zone', 'defined') | selectattr('k0s_zone', 'equalto', 'onprem')
+         | map(attribute='inventory_hostname') | list) | list }}
+    cloud_workers: "{{ groups['k0s_workers'] | difference(onprem_nodes) }}"
+    restricted_overrides: >-
+      {"spec":{"runtimeClassName":"gvisor","nodeSelector":{"topology.kubernetes.io/zone":"onprem"},
+       "tolerations":[{"key":"zone","operator":"Equal","value":"onprem","effect":"NoSchedule"}],
+       "securityContext":{"runAsNonRoot":true,"runAsUser":1000,"seccompProfile":{"type":"RuntimeDefault"}},
+       "containers":[{"name":"t","image":"busybox:1.36","command":["sleep","3600"],
+         "securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}
+  tasks:
+    - name: There is an on-prem node in the inventory
+      ansible.builtin.assert:
+        that: onprem_nodes | length > 0
+        fail_msg: "No worker with k0s_zone: onprem in the lab inventory."
+
+    - name: Clean up previous tests
+      ansible.builtin.shell: |
+        {{ k }} delete deployment lab-spread -n default --ignore-not-found --wait=true
+        {{ k }} -n {{ ns }} delete pod --all --ignore-not-found --wait=true
+        {{ k }} delete namespace lab-sec --ignore-not-found --wait=true
+      changed_when: false
+
+    - name: Pods without the toleration (6 replicas) stay off the on-prem node
+      ansible.builtin.shell: |
+        set -o pipefail
+        {{ k }} -n default create deployment lab-spread --image=busybox:1.36 --replicas=6 \
+          --dry-run=client -o json -- sleep 3600 \
+          | python3 -c 'import json,sys; d=json.load(sys.stdin); d["spec"]["template"]["spec"]["runtimeClassName"]="gvisor"; print(json.dumps(d))' \
+          | {{ k }} apply -f -
+        {{ k }} -n default rollout status deployment/lab-spread --timeout=180s
+        {{ k }} -n default get pods -l app=lab-spread -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}'
+      args:
+        executable: /bin/bash
+      register: lab_spread
+      changed_when: false
+      failed_when: >-
+        lab_spread.rc != 0 or
+        (lab_spread.stdout_lines | select('in', onprem_nodes) | list | length > 0)
+
+    - name: cilium-operator is off the on-prem node
+      ansible.builtin.command: >-
+        {{ k }} -n kube-system get pods -l io.cilium/app=operator
+        -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}'
+      register: lab_operator
+      changed_when: false
+      failed_when: lab_operator.stdout_lines | select('in', onprem_nodes) | list | length > 0
+
+    - name: A privileged pod is refused in the on-prem namespace
+      ansible.builtin.command: >-
+        {{ k }} -n {{ ns }} run lab-priv --image=busybox:1.36 --restart=Never
+        --overrides='{"spec":{"runtimeClassName":"gvisor","containers":[{"name":"lab-priv","image":"busybox:1.36","command":["sleep","60"],"securityContext":{"privileged":true}}]}}'
+      register: lab_priv
+      changed_when: false
+      failed_when: lab_priv.rc == 0 or 'PodSecurity' not in lab_priv.stderr
+
+    - name: The on-prem toleration is refused outside the on-prem namespaces
+      ansible.builtin.command: >-
+        {{ k }} -n default run lab-tolerates --image=busybox:1.36 --restart=Never --dry-run=server
+        --overrides='{"spec":{"runtimeClassName":"gvisor","tolerations":[{"key":"zone","operator":"Equal","value":"onprem","effect":"NoSchedule"}]}}'
+      register: lab_tol
+      changed_when: false
+      failed_when: lab_tol.rc == 0 or 'k0s-onprem-toleration' not in lab_tol.stderr
+
+    - name: Tolerating every taint is also refused outside the on-prem namespaces
+      ansible.builtin.command: >-
+        {{ k }} -n default run lab-tolerates-all --image=busybox:1.36 --restart=Never --dry-run=server
+        --overrides='{"spec":{"runtimeClassName":"gvisor","tolerations":[{"operator":"Exists"}]}}'
+      register: lab_tol_all
+      changed_when: false
+      failed_when: lab_tol_all.rc == 0 or 'k0s-onprem-toleration' not in lab_tol_all.stderr
+
+    - name: Restricted pod on the on-prem node
+      ansible.builtin.shell: |
+        {{ k }} -n {{ ns }} run lab-restricted --image=busybox:1.36 --restart=Never \
+          --overrides='{{ restricted_overrides | from_json | to_json }}'
+        {{ k }} -n {{ ns }} wait pod/lab-restricted --for=condition=Ready --timeout=180s
+        {{ k }} -n {{ ns }} get pod lab-restricted -o jsonpath='{.spec.nodeName}'
+      register: lab_restricted
+      changed_when: false
+      failed_when: lab_restricted.rc != 0 or lab_restricted.stdout_lines[-1] not in onprem_nodes
+
+    - name: The on-prem pod resolves DNS
+      ansible.builtin.command: "{{ k }} -n {{ ns }} exec lab-restricted -- nslookup kubernetes.default.svc.cluster.local"
+      register: lab_dns
+      changed_when: false
+      retries: 6
+      delay: 5
+      until: lab_dns.rc == 0
+
+    - name: Control - a pod outside the on-prem namespace reaches the same targets
+      ansible.builtin.shell: |
+        set -o pipefail
+        target=$({{ k }} -n kube-system get pods -l k8s-app=kube-dns -o jsonpath='{.items[0].status.podIP}')
+        pod=$({{ k }} -n default get pods -l app=lab-spread -o name | head -1)
+        {{ k }} -n default exec "$pod" -- nc -z -w 4 10.96.0.1 443
+        {{ k }} -n default exec "$pod" -- wget -q -T 4 -O /dev/null http://1.1.1.1/
+        {{ k }} -n default exec "$pod" -- wget -q -T 4 -O /dev/null "http://$target:8080/health"
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: The on-prem pod cannot reach the API, the internet or pods in other namespaces
+      ansible.builtin.shell: |
+        set -o pipefail
+        target=$({{ k }} -n kube-system get pods -l k8s-app=kube-dns -o jsonpath='{.items[0].status.podIP}')
+        if {{ k }} -n {{ ns }} exec lab-restricted -- nc -z -w 4 10.96.0.1 443; then echo "REACHED the API"; exit 1; fi
+        for url in "http://1.1.1.1/" "http://$target:8080/health"; do
+          if {{ k }} -n {{ ns }} exec lab-restricted -- wget -q -T 4 -O /dev/null "$url" 2>/dev/null; then
+            echo "REACHED $url"; exit 1
+          fi
+        done
+        echo blocked
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Secret of a pod on another node
+      ansible.builtin.shell: |
+        {{ k }} create namespace lab-sec
+        {{ k }} -n lab-sec create secret generic lab-secret --from-literal=k=v
+        {{ k }} -n lab-sec run lab-uses-secret --image=busybox:1.36 --restart=Never \
+          --overrides='{"spec":{"runtimeClassName":"gvisor","nodeName":"{{ cloud_workers[-1] }}","volumes":[{"name":"s","secret":{"secretName":"lab-secret"}}],"containers":[{"name":"c","image":"busybox:1.36","command":["sleep","3600"],"volumeMounts":[{"name":"s","mountPath":"/s"}]}]}}'
+      changed_when: false
+
+    - name: Another worker's kubelet cannot read the secret (NodeRestriction)
+      ansible.builtin.command: >-
+        /usr/local/bin/k0s kubectl --kubeconfig /var/lib/k0s/kubelet.conf
+        -n lab-sec get secret lab-secret
+      delegate_to: "{{ cloud_workers[0] }}"
+      register: lab_kubelet_secret
+      changed_when: false
+      failed_when: lab_kubelet_secret.rc == 0 or 'forbidden' not in lab_kubelet_secret.stderr
+
+    - name: Remove the test resources
+      ansible.builtin.shell: |
+        {{ k }} delete deployment lab-spread -n default --ignore-not-found --wait=false
+        {{ k }} -n {{ ns }} delete pod --all --ignore-not-found --wait=false
+        {{ k }} delete namespace lab-sec --ignore-not-found --wait=false
+      changed_when: false

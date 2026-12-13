@@ -1,0 +1,69 @@
+---
+# Checks that depend only on the inventory: they run on the Ansible machine
+# without touching any host.
+
+- name: Check whether the mesh state file exists
+  ansible.builtin.stat:
+    path: "{{ mesh_state_file }}"
+  register: preflight_state_file
+
+- name: Load the mesh state file
+  ansible.builtin.include_vars:
+    file: "{{ mesh_state_file }}"
+  when: preflight_state_file.stat.exists
+
+- name: Validate the global switches
+  ansible.builtin.assert:
+    that:
+      - k0s_bootstrap | string | lower in ['true', 'false', 'yes', 'no', '1', '0']
+      - k0s_prune | string | lower in ['true', 'false', 'yes', 'no', '1', '0']
+      - k0s_prune_max | string is match('^[0-9]+$')
+      - k0s_prune_max | int >= 1
+      - k0s_version is match('^v[0-9]+\.[0-9]+\.[0-9]+\+k0s\.[0-9]+$')
+    fail_msg: >-
+      Invalid global variables: k0s_bootstrap and k0s_prune must be booleans,
+      k0s_prune_max an integer >= 1 and k0s_version in the form vX.Y.Z+k0s.N.
+    quiet: true
+
+# A plain -e onprem_namespaces=app arrives as a string, and the loops would
+# walk it letter by letter.
+- name: Validate the on-prem namespaces
+  ansible.builtin.assert:
+    that:
+      - onprem_namespaces is sequence and onprem_namespaces is not string
+      - onprem_namespaces | reject('match', '^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$') | list | length == 0
+      - onprem_namespaces | unique | length == onprem_namespaces | length
+      - onprem_netpol_allow is mapping
+      - onprem_netpol_allow.keys() | difference(onprem_namespaces) | length == 0
+    fail_msg: >-
+      onprem_namespaces must be a list of valid namespace names without duplicates
+      (e.g. -e '{"onprem_namespaces": ["app"]}'), and onprem_netpol_allow must be a
+      mapping whose keys are in onprem_namespaces.
+    quiet: true
+
+- name: Validate the gVisor and admission policy variables
+  ansible.builtin.assert:
+    that:
+      - gvisor_version | string is match('^[0-9]{8}(\\.[0-9]+)?$')
+      - gvisor_exempt_namespaces is sequence and gvisor_exempt_namespaces is not string
+      - gvisor_exempt_namespaces | reject('match', '^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$') | list | length == 0
+      - gvisor_exempt_namespaces | unique | length == gvisor_exempt_namespaces | length
+      - "'kube-system' in gvisor_exempt_namespaces"
+      - gvisor_exempt_namespaces | intersect(onprem_namespaces) | length == 0
+      - k8s_admission_action in ['Deny', 'Warn']
+    fail_msg: >-
+      Invalid gVisor variables (ADR-016): gvisor_version must be YYYYMMDD or
+      YYYYMMDD.N; gvisor_exempt_namespaces a list of valid namespaces without
+      duplicates, including kube-system and no on-prem namespace;
+      k8s_admission_action Deny or Warn.
+    quiet: true
+
+- name: Validate the inventory
+  ansible.builtin.set_fact:
+    preflight_inventory_errors: >-
+      {{ groups | k0s_validate_inventory(hostvars, mesh_cidr, mesh_peers | default({})) }}
+
+- name: Refuse an invalid inventory
+  ansible.builtin.fail:
+    msg: "Invalid inventory:\n- {{ preflight_inventory_errors | join('\n- ') }}"
+  when: preflight_inventory_errors | length > 0

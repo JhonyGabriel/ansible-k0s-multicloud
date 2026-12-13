@@ -1,0 +1,106 @@
+---
+# site.yml step 3: k0s prerequisites on every active host.
+
+- name: Set the hostname to the inventory name (it becomes the node name)
+  ansible.builtin.hostname:
+    name: "{{ inventory_hostname }}"
+    use: systemd
+
+# With preserve_hostname: false (the default on many clouds), cloud-init resets
+# the hostname to the instance name on every boot, and the node would come back
+# under another name.
+- name: Check for cloud-init
+  ansible.builtin.stat:
+    path: /etc/cloud/cloud.cfg.d
+  register: k0s_cloud_init
+
+- name: Stop cloud-init from changing the hostname at boot
+  ansible.builtin.copy:
+    dest: /etc/cloud/cloud.cfg.d/99-k0s-hostname.cfg
+    content: |
+      # Managed by Ansible (k0s_common): the hostname is the node name.
+      preserve_hostname: true
+    owner: root
+    group: root
+    mode: "0644"
+  when: k0s_cloud_init.stat.exists
+
+- name: Check for active swap
+  ansible.builtin.command: swapon --noheadings --show=NAME
+  register: k0s_swap
+  changed_when: false
+
+- name: Turn swap off
+  ansible.builtin.command: swapoff -a
+  when: k0s_swap.stdout | trim | length > 0
+  changed_when: true
+
+- name: Remove swap from fstab
+  ansible.builtin.replace:
+    path: /etc/fstab
+    regexp: '^([^#\s]+\s+[^\s]+\s+swap\s+.*)$'
+    replace: '# \1  # disabled by Ansible (k0s)'
+
+- name: Load the kernel modules at boot
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/k0s.conf
+    content: |
+      # Managed by Ansible (k0s_common role).
+      overlay
+      br_netfilter
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Load the kernel modules now
+  community.general.modprobe:
+    name: "{{ item }}"
+    state: present
+  loop: [overlay, br_netfilter]
+
+- name: Set the Kubernetes sysctls
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    sysctl_file: /etc/sysctl.d/90-k0s.conf
+    sysctl_set: true
+    reload: true
+  loop: "{{ k0s_sysctls | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+
+- name: Read the k0s release checksums
+  ansible.builtin.uri:
+    url: "{{ k0s_release_url }}/sha256sums.txt"
+    return_content: true
+  register: k0s_sums
+  run_once: true
+  delegate_to: localhost
+  become: false
+  check_mode: false
+
+- name: Pick the binary for the architecture
+  ansible.builtin.set_fact:
+    k0s_binary_name: "k0s-{{ k0s_version }}-{{ k0s_arch_map[ansible_architecture] }}"
+
+- name: Extract the binary checksum
+  ansible.builtin.set_fact:
+    k0s_binary_sha256: >-
+      {{ k0s_sums.content.splitlines()
+         | select('search', '[ *]' ~ (k0s_binary_name | regex_escape) ~ '$')
+         | map('split') | map('first') | first | default('') }}
+
+- name: Refuse a release without a checksum for the binary
+  ansible.builtin.assert:
+    that: k0s_binary_sha256 | length == 64
+    fail_msg: "No checksum for {{ k0s_binary_name }} in {{ k0s_release_url }}/sha256sums.txt"
+    quiet: true
+
+- name: Download the k0s binary (checksum verified)
+  ansible.builtin.get_url:
+    url: "{{ k0s_release_url }}/{{ k0s_binary_name | urlencode }}"
+    dest: /usr/local/bin/k0s
+    checksum: "sha256:{{ k0s_binary_sha256 }}"
+    owner: root
+    group: root
+    mode: "0755"

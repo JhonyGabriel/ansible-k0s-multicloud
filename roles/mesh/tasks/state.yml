@@ -1,0 +1,19 @@
+---
+# Writes the mesh state on the Ansible machine and publishes it for the next
+# tasks in hostvars['localhost'].mesh_peers_now.
+
+- name: Write the mesh state file
+  ansible.builtin.template:
+    src: mesh_peers.yml.j2
+    dest: "{{ mesh_state_file }}"
+    mode: "0644"
+  run_once: true
+  delegate_to: localhost
+  become: false
+
+- name: Publish the current state
+  ansible.builtin.set_fact:
+    mesh_peers_now: "{{ mesh_state_new }}"
+  run_once: true
+  delegate_to: localhost
+  delegate_facts: true
